@@ -1,0 +1,282 @@
+from pathlib import Path
+import subprocess, json, shutil, tempfile, base64, threading
+from app_paths import ROOT
+from PySide6.QtWidgets import QFileDialog
+
+def resolve_ffmpeg():
+    for candidate in (ROOT / "Engine" / "ffmpeg.exe", ROOT / "Engine" / "ffmpeg"):
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("ffmpeg")
+
+
+class DesktopBridge:
+    def _library_api(self):
+        from app_paths import DATA
+        from music_library.desktop_api import LibraryDesktopAPI
+        if not hasattr(self, '_music_library_api'):
+            self._music_library_api = LibraryDesktopAPI(DATA / 'music_library' / 'catalog.sqlite')
+        return self._music_library_api
+
+    def _library_monitor(self):
+        from app_paths import DATA
+        from music_library.monitored_folders import MonitoredFolders
+        if not hasattr(self, "_music_monitor"):
+            self._music_monitor = MonitoredFolders(self._library_api().model.catalog,
+                                                   DATA / "music_library" / "covers")
+        return self._music_monitor
+
+    def library_import_folder(self, root):
+        return self._library_monitor().import_path(root)
+
+    def library_monitor_status(self):
+        return self._library_monitor().status()
+
+    def library_monitor_remove(self, root):
+        return self._library_monitor().remove(root)
+
+    def library_monitor_stop(self):
+        if hasattr(self, "_music_monitor"):
+            self._music_monitor.stop()
+
+    def library_monitor_close(self):
+        if hasattr(self, "_music_monitor"):
+            self._music_monitor.close()
+
+    def _discogs_service(self):
+        import os
+        from music_library.discogs_service import DiscogsService
+        if not hasattr(self, "_discogs"):
+            root = os.environ.get("LOCALAPPDATA")
+            path = Path(root) / "AudioStudioMusicLibrary" / "credentials" / "discogs.bin" if root else None
+            self._discogs = DiscogsService(self._library_api().model.catalog, path)
+        return self._discogs
+
+    def discogs_configure(self, token, remember=False):
+        service = self._discogs_service()
+        with service._lock:
+            service._pending.clear()
+            return service.session.configure(token, remember is True)
+
+    def discogs_restore(self):
+        return self._discogs_service().session.restore()
+
+    def discogs_verify(self):
+        return self._discogs_service().session.provider().verify()
+
+    def discogs_status(self):
+        return self._discogs_service().session.status()
+
+    def discogs_disconnect(self):
+        service = self._discogs_service()
+        with service._lock:
+            service._pending.clear()
+            return service.session.clear()
+
+    def discogs_search(self, track_id):
+        return self._discogs_service().search(track_id)
+
+    def discogs_candidates(self, track_id, release_id):
+        return self._discogs_service().candidates(track_id, release_id)
+
+    def discogs_confirm(self, proposal_id, fields):
+        return self._discogs_service().confirm(proposal_id, fields)
+
+    def discogs_reset(self, track_id, fields):
+        return self._discogs_service().reset(track_id, fields)
+
+    def discogs_artwork_preview(self, url):
+        from music_library.discogs_artwork import preview
+        return "data:image/jpeg;base64," + base64.b64encode(preview(url)).decode("ascii")
+
+    def _library_playback(self):
+        from music_library.playback import LibraryPlayback
+        if not hasattr(self, "_playback"):
+            self._playback = LibraryPlayback(self._library_api().model.catalog, self._window)
+        return self._playback
+
+    def library_play(self, track_id):
+        return self._library_playback().open(track_id)
+
+    def library_shuffle_start(self, total, current):
+        from music_library.queue_order import ShuffleOrder
+        self._library_shuffle = ShuffleOrder(total, current)
+        return True
+
+    def library_shuffle_step(self, direction, repeat=False):
+        order = getattr(self, "_library_shuffle", None)
+        if order is None:
+            raise ValueError("Shuffle non inizializzato")
+        if direction == -1:
+            return order.previous()
+        if direction == 1:
+            return order.next(bool(repeat))
+        raise ValueError("Direzione non valida")
+
+    def library_playback_waveform(self, track_id):
+        from music_library.view_model import LibraryViewModel
+        model = LibraryViewModel(self._library_api().model.catalog)
+        model.select(track_id)
+        detail = model.details()
+        raw = detail.get("waveform") if detail else None
+        peaks = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        if peaks:
+            return peaks
+        if not detail:
+            return []
+        with model.catalog.connect() as c:
+            paths = [r[0] for r in c.execute("SELECT path FROM locations WHERE track_id=? AND available=1 ORDER BY id", (track_id,))]
+        source = next((p for p in paths if Path(p).is_file()), None)
+        if not source:
+            return []
+        result = self.waveform(source, detail.get("duration"))
+        return result.get("peaks", []) if result.get("ok") else []
+
+    def library_playback_status(self):
+        return self._library_playback().snapshot()
+
+    def library_playback_toggle(self):
+        return self._library_playback().toggle()
+
+    def library_playback_seek(self, milliseconds):
+        return self._library_playback().seek(milliseconds)
+
+    def library_playback_volume(self, fraction):
+        return self._library_playback().volume(fraction)
+
+    def library_playback_stop(self):
+        playback = getattr(self, "_playback", None)
+        return playback.stop() if playback else None
+
+    def library_artwork(self, track_id):
+        from app_paths import DATA
+        return self._library_api().artwork(track_id, DATA / 'music_library' / 'covers')
+
+    def library_pick_playlist_destination(self):
+        path = QFileDialog.getSaveFileName(self._window, "Esporta playlist", "playlist.m3u8", "Playlist M3U8 (*.m3u8)")[0]
+        if not path:
+            return None
+        return path if path.lower().endswith(".m3u8") else path+".m3u8"
+
+    def library_export_playlist(self, kind, identifier, destination, relative=False):
+        from music_library.playlist_export import export
+        return export(self._library_api().model.catalog,kind,identifier,destination,relative)
+
+    def library_smart_playlists(self):
+        from music_library.smart_playlists import list_playlists
+        return list_playlists(self._library_api().model.catalog)
+
+    def library_smart_edit(self, action, args):
+        from music_library import smart_playlists
+        operations = {"save":smart_playlists.save,"delete":smart_playlists.delete,"items":smart_playlists.items}
+        if action not in operations or not isinstance(args,list):
+            raise ValueError("Operazione playlist intelligente non valida")
+        return operations[action](self._library_api().model.catalog,*args)
+
+    def library_collections(self):
+        from music_library.collections import list_collections
+        return list_collections(self._library_api().model.catalog)
+
+    def library_collection_edit(self, action, args):
+        from music_library import collections
+        operations = {"create":collections.create,"rename":collections.rename,"delete":collections.delete,"assign":collections.assign,"items":collections.items}
+        if action not in operations or not isinstance(args,list):
+            raise ValueError("Operazione raccolta non valida")
+        return operations[action](self._library_api().model.catalog,*args)
+
+    def library_playlists(self):
+        from music_library.playlists import list_playlists
+        return list_playlists(self._library_api().model.catalog)
+
+    def library_playlist_edit(self, action, args):
+        from music_library import playlists
+        operations = {"create":playlists.create,"rename":playlists.rename,"delete":playlists.delete,"add":playlists.add,"remove":playlists.remove,"reorder":playlists.reorder,"items":playlists.items,"details":playlists.details}
+        if action not in operations or not isinstance(args,list):
+            raise ValueError("Operazione playlist non valida")
+        return operations[action](self._library_api().model.catalog,*args)
+
+    def library_update_metadata(self, track_ids, changes):
+        from music_library.user_metadata import update
+        if not isinstance(changes,dict) or not set(changes)<= {"favorite","rating","notes"}:
+            raise ValueError("Metadati non validi")
+        return update(self._library_api().model.catalog,track_ids,**changes)
+
+    def library_set_tag(self, track_ids, tag, enabled):
+        from music_library.tags import set_tag
+        return set_tag(self._library_api().model.catalog, track_ids, tag, enabled)
+
+    def library_get_tags(self, track_id):
+        from music_library.tags import get_tags
+        return get_tags(self._library_api().model.catalog, track_id)
+
+    def library_tag_playlists(self):
+        from music_library.tag_playlists import list_playlists
+        return list_playlists(self._library_api().model.catalog)
+
+    def library_tracks(self, *args):
+        return self._library_api().tracks(*args)
+
+    def library_groups(self, *args):
+        return self._library_api().groups(*args)
+
+    def library_select(self, track_id):
+        return self._library_api().select(track_id)
+
+    def library_mode(self, mode):
+        return self._library_api().set_mode(mode)
+
+    def library_next_page(self, *args):
+        return self._library_api().next_page(*args)
+
+    def library_analysis_start(self, track_ids):
+        from music_library.analysis_queue import AnalysisQueue
+        if not isinstance(track_ids,list):
+            raise ValueError("Selezione non valida")
+        if not hasattr(self, "_analysis_queue"):
+            engine = resolve_ffmpeg()
+            probe = next((str(p) for p in (ROOT / "Engine" / "ffprobe.exe", ROOT / "Engine" / "ffprobe") if p.is_file()), None) or shutil.which("ffprobe")
+            if not engine or not probe:
+                raise ValueError("Motori FFmpeg e FFprobe non disponibili")
+            self._analysis_queue = AnalysisQueue(self._library_api().model.catalog,engine,probe)
+        self._analysis_queue.start(track_ids)
+        return self._analysis_queue.snapshot()
+
+    def library_analysis_status(self):
+        queue = getattr(self,"_analysis_queue",None)
+        return queue.snapshot() if queue else {"status":"idle","total":0,"completed":0,"failed":0,"current":None,"errors":[],"percent":0}
+
+    def library_analysis_cancel(self):
+        queue = getattr(self,"_analysis_queue",None)
+        if queue:
+            queue.cancel()
+        return self.library_analysis_status()
+
+    def library_correct(self, track_id, changes):
+        from music_library.corrections import correct
+        if not isinstance(changes,dict) or not changes or set(changes)-{"bpm","camelot"}:
+            raise ValueError("Correzione non valida")
+        return correct(self._library_api().model.catalog,track_id,**changes)
+
+    def waveform(self, source, duration):
+        try:
+            import array
+            import math
+            engine = resolve_ffmpeg()
+            duration = float(duration)
+            if not engine or not math.isfinite(duration) or duration <= 0 or duration > 86400:
+                raise ValueError("Durata o motore non valido")
+            rate = 800
+            raw = subprocess.check_output([engine, "-nostdin", "-v", "error", "-i", str(Path(source)), "-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-t", str(duration), "-f", "s16le", "pipe:1"], timeout=90, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            samples = array.array("h")
+            samples.frombytes(raw)
+            if not samples:
+                raise ValueError("Audio vuoto")
+            count = 240
+            peaks = [max((abs(x) for x in samples[i*len(samples)//count:(i+1)*len(samples)//count]), default=0)/32768 for i in range(count)]
+            return {"ok": True, "peaks": peaks}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+    def pick_folder(self):
+        return QFileDialog.getExistingDirectory(self._window, "Seleziona cartella") or None
+
+

@@ -1,0 +1,901 @@
+/* Native mode only; standalone design reference remains unchanged. */
+function prepareMusicLibrary() {
+    // Drop the standalone mock data before the asynchronous native bridge starts.
+    const el = id => document.getElementById(id);
+    for (const id of ["rows", "covers", "detail", "wave"]) el(id).replaceChildren();
+    for (const id of ["title", "artist"]) el(id).textContent = "";
+    el("thumb").removeAttribute("src");
+    el("count").textContent = "Caricamento catalogo…";
+    el("search").oninput = null;
+    const time = document.querySelector("footer > small");
+    if (time) time.textContent = "–:– / –:–";
+    document.querySelectorAll("[data-mode]").forEach(b => { b.onclick = null; });
+    for (const id of ["nav", "lists", "folders"]) {
+        el(id).querySelectorAll("button").forEach((button, index) => {
+            button.onclick = null;
+            button.querySelector("small")?.replaceChildren();
+            if (id === "nav" && (index === 0 || index === 3)) {
+                button.onclick = () => {
+                    el("nav").querySelectorAll("button").forEach(b => b.classList.toggle("active", b === button));
+                };
+            } else {
+                button.disabled = true;
+                button.title = "Non ancora disponibile";
+            }
+        });
+    }
+    for (const id of ["shuffle", "prev", "play", "next", "repeat"]) {
+        const button = el(id);
+        if (button) {
+            button.onclick = null;
+            button.disabled = true;
+        }
+    }
+}
+
+function startMusicLibrary() {
+    if (window.__musicLibraryStarted) return;
+    window.__musicLibraryStarted = true;
+    const api = window.pywebview.api;
+    let generation = 0, selected = null, sort = "artist", descending = false, filters = {}, offset = 0, total = 0, sectionFilters = {}, sidebarSection = null;
+    const pageSize = 100;
+    let visibleTracks=[], queue=[], queueIndex=-1, repeat=false, advancing=false, endedHandled=false, queueContext=null, visibleContext=null, queueOffset=0, queueTotal=0;
+    const selection = new Set();
+    let selectionAnchor = null;
+    const el = id => document.getElementById(id);
+    const cell = (row, value) => {
+        const td = document.createElement("td");
+        td.textContent = value ?? "—";
+        row.append(td);
+    };
+    function clearResults() {
+        for (const id of ["covers", "rows", "detail"]) el(id).replaceChildren();
+        selected = null;
+        visibleTracks=[];
+        selection.clear(); selectionAnchor=null;
+    }
+    function setMode(mode) {
+        document.body.className = mode;
+        document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+    }
+    function readBpm(text) {
+        const input = text.trim();
+        if (!input) return null;
+        const bpm = /^\d+(?:[.,]\d+)?$/.test(input) ? Number(input.replace(",", ".")) : NaN;
+        if (!Number.isFinite(bpm) || bpm <= 0) {
+            throw new Error("BPM non valido: inserisci un numero positivo (es. 128,5).");
+        }
+        return bpm;
+    }
+    async function refresh(reselect = null) {
+        const request = ++generation;
+        const query = el("search").value;
+        const activeFilters = {...filters,...sectionFilters};
+        try {
+            if (sidebarSection) {
+                const section = sidebarSection;
+                const result = await api.library_groups(section, query, pageSize, offset, activeFilters);
+                if (request !== generation) return;
+                total = result.total;
+                clearResults();
+                const fields = section === "release" ? ["artist", "album"] : [section];
+                for (const item of result.items) {
+                    const tr = document.createElement("tr");
+                    cell(tr, fields.map(f => item[f] || (f === "album" ? "Senza release" : "—")).join(" — "));
+                    cell(tr, item.track_count + " tracce");
+                    tr.onclick = () => {
+                        sidebarSection = null;
+                        sectionFilters = Object.fromEntries(fields.map(f => [f, item[f]]));
+                        offset = 0;
+                        refresh();
+                    };
+                    el("rows").append(tr);
+                }
+                el("count").textContent = total + " gruppi · " + result.items.length + " visualizzati";
+                return;
+            }
+            if(document.body.classList.contains("immersive")){
+                const groups=await api.library_groups("release",query,pageSize,offset,activeFilters);
+                if(request!==generation)return;
+                total=groups.total;
+                clearResults();
+                for(const group of groups.items){
+                    const album=document.createElement("div");album.className="album";
+                    const image=document.createElement("img");image.className="cover";image.alt="";
+                    const name=document.createElement("b");name.textContent=group.album||"Senza release";
+                    const artist=document.createElement("small");artist.textContent=group.artist+" · "+group.track_count+" tracce";
+                    album.append(image,name,artist);el("covers").append(album);
+                    api.library_artwork(group.representative_id).then(src=>{if(request===generation && src?.startsWith("data:image/jpeg;base64,"))image.src=src;}).catch(()=>{});
+                    album.onclick=()=>{sectionFilters={artist:group.artist,album:group.album};offset=0;document.querySelector('[data-mode="hybrid"]').click();};
+                }
+                el("count").textContent=groups.total+" release · "+groups.items.length+" visualizzate";
+                return;
+            }
+            const result = await api.library_tracks(query, activeFilters, sort, descending, pageSize, offset);
+            if (request !== generation) return;
+            total=result.total;
+            clearResults();
+            visibleTracks=result.items.slice();
+            visibleContext={query,filters:activeFilters,sort,descending,offset,total:result.total};
+            const releases = new Set();
+            let rowToReselect = null;
+            for (const [i, track] of result.items.entries()) {
+                const tr = document.createElement("tr");
+                for (const value of [offset+i+1,track.title,track.artist,track.album,track.label,track.genre,track.bpm,track.musical_key,track.favorite?"♥":"♡","★".repeat(track.rating||0),track.year]) cell(tr,value);
+                const titleCell = tr.children[1];
+                const titleWrap = document.createElement("div");
+                titleWrap.className = "trackcell";
+                const miniature = document.createElement("img");
+                miniature.alt = "";
+                const titleText = document.createElement("span");
+                titleText.textContent = track.title;
+                titleWrap.append(miniature,titleText);
+                titleCell.replaceChildren(titleWrap);
+                const album = document.createElement("div");
+                album.className = "album";
+                const cover = document.createElement("img");
+                cover.className = "cover";
+                cover.alt = "";
+                const name = document.createElement("b");
+                name.textContent = track.album || track.title;
+                const artist = document.createElement("small");
+                artist.textContent = track.artist;
+                album.append(cover,name,artist);
+                const releaseKey=JSON.stringify([track.artist,track.album||track.id]);
+                if (!releases.has(releaseKey) && (releases.size < 7 || document.body.classList.contains("immersive"))) {el("covers").append(album);releases.add(releaseKey);}
+                if(track.cover) api.library_artwork(track.id).then(src=>{
+                    if(request!==generation || !src || !src.startsWith("data:image/jpeg;base64,")) return;
+                    miniature.src=src; cover.src=src;
+                }).catch(()=>{});
+                album.onclick=()=>tr.click();
+                tr.oncontextmenu = event => {
+                    event.preventDefault();
+                    if(!selection.has(track.id)){selection.clear();selection.add(track.id);selectionAnchor=i;}
+                    const ids=[...selection];
+                    const dialog=document.createElement("dialog");
+                    dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:16px";
+                    const heading=document.createElement("p");heading.textContent=ids.length+" brani selezionati";dialog.append(heading);
+                    for(const tag of ["revelation","timeless"])for(const enabled of [true,false]){
+                        const button=document.createElement("button");
+                        button.textContent=(enabled?"Assegna ":"Rimuovi ")+(tag==="revelation"?"Revelation":"Timeless");
+                        button.onclick=async()=>{dialog.close();try{await api.library_set_tag(ids,tag,enabled);await refresh(track.id);}catch(e){el("count").textContent=e.message;}};
+                        dialog.append(button,document.createElement("br"));
+                    }
+                    const personal=document.createElement("div");
+                    const addCommand=(label,changes)=>{
+                        const button=document.createElement("button");button.textContent=label;
+                        button.onclick=async()=>{dialog.close();try{await api.library_update_metadata(ids,changes);await refresh(track.id);}catch(e){el("count").textContent=e.message;}};
+                        personal.append(button);
+                    };
+                    addCommand("Aggiungi ai preferiti",{favorite:true});
+                    addCommand("Rimuovi dai preferiti",{favorite:false});
+                    const ratingLabel=document.createElement("p");ratingLabel.textContent="Valutazione";personal.append(ratingLabel);
+                    for(let rating=0;rating<=5;rating++)addCommand(rating===0?"Azzera":"★".repeat(rating),{rating});
+                    dialog.append(personal);
+                    const close=document.createElement("button");close.textContent="Annulla";close.onclick=()=>dialog.close();dialog.append(close);
+                    dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
+                };
+                tr.onclick = async (event) => {
+                    if(event?.shiftKey && selectionAnchor!==null){
+                        const lo=Math.min(selectionAnchor,i),hi=Math.max(selectionAnchor,i);
+                        for(let j=lo;j<=hi;j++)selection.add(result.items[j].id);
+                    }else if(event?.ctrlKey||event?.metaKey){
+                        if(selection.has(track.id))selection.delete(track.id);else selection.add(track.id);
+                        selectionAnchor=i;
+                    }else{selection.clear();selection.add(track.id);selectionAnchor=i;}
+                    selected = track.id;
+                    let detail;
+                    try { detail = await api.library_select(track.id); }
+                    catch(error) { if(request===generation && selected===track.id) el("count").textContent=error.message; return; }
+                    if (request !== generation || selected !== track.id || !detail) return;
+                    el("rows").querySelectorAll("tr").forEach((r,j)=>{const active=selection.has(result.items[j].id);r.classList.toggle("selected",active);r.setAttribute("aria-selected",String(active));});
+                    el("detail").replaceChildren();
+                    const summary=document.createElement("div");summary.className="summary";
+                    const image=document.createElement("img");image.className="cover";image.alt="";
+                    if(cover.hasAttribute("src")) image.src=cover.src;
+                    else if(detail.cover) api.library_artwork(track.id).then(src=>{
+                        if(request===generation && selected===track.id && src?.startsWith("data:image/jpeg;base64,")){image.src=src;}
+                    }).catch(()=>{});
+                    const info=document.createElement("div");
+                    const heading=document.createElement("h3");heading.textContent=detail.album||detail.title;info.append(heading);
+                    for(const value of [detail.artist,"Release: "+(detail.album||"—"),"Etichetta: "+(detail.label||"—"),"Anno: "+(detail.year??"—"),"Genere: "+(detail.genre||"—")]){
+                        const p=document.createElement("p");p.textContent=value;info.append(p);
+                    }
+                    summary.append(image,info);el("detail").append(summary);
+                    const actions=document.createElement("div");actions.className="actions";
+                    for(const label of ["Riproduci","♡","☷","•••"]){const button=document.createElement("button");button.textContent=label;button.disabled=true;actions.append(button);}
+                    actions.firstChild.className="gold";actions.firstChild.disabled=false;actions.firstChild.onclick=()=>playTrack(detail);el("detail").append(actions);
+                    const savePersonal=async changes=>{try{await api.library_update_metadata([track.id],changes);await refresh(track.id);}catch(e){el("count").textContent=e.message;}};
+                    const heart=actions.children[1];heart.disabled=false;heart.textContent=detail.favorite?"♥":"♡";heart.onclick=()=>savePersonal({favorite:!detail.favorite});
+                    const seconds=Number.isFinite(detail.duration)?Math.floor(detail.duration):null;
+                    const duration=seconds===null?"—":Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
+                    for (const [label,value] of [["BPM",detail.bpm],["Tonalità",detail.musical_key],["Durata",duration],["Formato",detail.format],["Dimensione",null],["Valutazione","★".repeat(detail.rating||0)+"☆".repeat(5-(detail.rating||0))],["Tag",null]]) {
+                        const line=document.createElement("div");line.className="detailrow";
+                        if(label==="Valutazione"){
+                            const caption=document.createElement("span");caption.textContent=label;line.append(caption);
+                            const stars=document.createElement("span");
+                            for(let rating=1;rating<=5;rating++){
+                                const star=document.createElement("button");star.textContent=rating<=detail.rating?"★":"☆";star.title=rating+" stelle";star.setAttribute("aria-label",star.title);
+                                star.style.cssText="background:transparent;border:0;color:inherit;padding:0;cursor:pointer";
+                                star.onclick=()=>savePersonal({rating:rating===detail.rating?0:rating});stars.append(star);
+                            }
+                            line.append(stars);el("detail").append(line);continue;
+                        }
+                        if(label==="Tag"){
+                            const caption=document.createElement("span");caption.textContent=label;line.append(caption);
+                            const controls=document.createElement("span");
+                            for(const tag of ["revelation","timeless"]){
+                                const lab=document.createElement("label"),check=document.createElement("input");check.type="checkbox";check.checked=Boolean(track[tag]);
+                                lab.append(check,document.createTextNode(tag==="revelation"?"Revelation":"Timeless"));controls.append(lab);
+                                check.onchange=async()=>{check.disabled=true;try{await api.library_set_tag([track.id],tag,check.checked);await refresh(track.id);}catch(e){check.checked=!check.checked;el("count").textContent=e.message;}finally{check.disabled=false;}};
+                            }
+                            line.append(controls);el("detail").append(line);continue;
+                        }
+                        for(const text of [label,value??"—"]){const span=document.createElement("span");span.textContent=text;line.append(span);}
+                        el("detail").append(line);
+                    }
+                    const more=actions.lastElementChild;
+                    more.disabled=false;more.title="Comandi analisi";
+                    more.onclick=()=>{
+                        const old=el("detail").querySelector("[data-analysis-menu]");
+                        if(old){old.remove();more.setAttribute("aria-expanded","false");return;}
+                        const menu=document.createElement("div");menu.dataset.analysisMenu="";menu.className="actions";
+                        menu.style.flexWrap="wrap";
+                        more.setAttribute("aria-expanded","true");
+                        const command=(label,fn,disabled=false)=>{
+                            const button=document.createElement("button");button.textContent=label;button.disabled=disabled;
+                            button.onclick=async()=>{menu.remove();more.setAttribute("aria-expanded","false");try{await fn();}catch(e){el("count").textContent=e.message;}};
+                            menu.append(button);
+                        };
+                        const correct = async changes => {
+                            await api.library_correct(track.id, changes);
+                            if (request === generation) await refresh(selected);
+                        };
+                        command("Cerca metadati su Discogs",()=>discogsLookup(track.id));
+                        command("Ripristina metadati Discogs",()=>discogsReset(track.id));
+                        command("Analizza brano",async()=>{await api.library_analysis_start([track.id]);monitorAnalysis();});
+                        command("Analizza selezione ("+selection.size+")",async()=>{await api.library_analysis_start([...selection]);monitorAnalysis();},selection.size<2);
+                        command("Annulla analisi",async()=>{await api.library_analysis_cancel();monitorAnalysis();});
+                        for(const [field,label,value] of [["bpm","BPM",detail.bpm],["camelot","Camelot",detail.musical_key]]){
+                            command("Correggi "+label,async()=>{
+                                const input=window.prompt(label+" (vuoto per ripristinare)",value??"");
+                                if (input === null) return;
+                                const parsed = field === "bpm" ? readBpm(input) : (input.trim().toUpperCase() || null);
+                                await correct({[field]: parsed});
+                            });
+                        }
+                        for(const factor of [.5,2]){
+                            const bpm=detail.bpm*factor;
+                            command(factor===.5?"BPM ÷2":"BPM ×2",()=>correct({bpm}),!Number.isFinite(detail.bpm)||!Number.isFinite(bpm)||bpm<=0);
+                        }
+                        command("Ripristina valori automatici",()=>correct({bpm:null,camelot:null}));
+                        actions.after(menu);
+                    };
+                    const notesLabel=document.createElement("p");notesLabel.className="notes-label";notesLabel.textContent="Note";
+                    const notes=document.createElement("textarea");notes.value=detail.notes||"";notes.maxLength=65536;
+                    notes.onchange=async()=>{try{await api.library_update_metadata([track.id],{notes:notes.value});}catch(e){el("count").textContent=e.message;}};
+                    el("detail").append(notesLabel,notes);
+                };
+                tr.ondblclick=()=>playTrack(track);
+                el("rows").append(tr);
+                if (track.id === reselect) rowToReselect = tr;
+            }
+            el("count").textContent = result.total + " tracce · " + result.items.length + " visualizzate";
+            rowToReselect?.click();
+        } catch(error) {
+            if(request===generation) el("count").textContent = "Errore catalogo: "+error.message;
+        }
+    }
+    let shuffle=false, shuffleReady=false;
+    let playbackId=null, playbackSerial=0, playbackBusy=false;
+    const timeLabel=document.querySelector("footer > small");
+    const volume=document.querySelector('footer input[type="range"]');
+    const formatTime=ms=>Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0");
+    const wave=el("wave");
+    let playbackDuration=0, seekable=false, dragging=false;
+    function drawWave(peaks){
+        wave.replaceChildren();
+        const ns="http://www.w3.org/2000/svg";
+        const values=Array.isArray(peaks)?peaks.slice(0,500):[];
+        const path=document.createElementNS(ns,"path");
+        path.setAttribute("d",values.length?values.map((v,i)=>{const x=(i+.5)*460/values.length;const h=Math.max(1,Math.min(1,Math.max(0,Number(v)||0))*37);return "M"+x+" "+(40-h)+"V"+(40+h);}).join(" "):"M0 40H460");
+        path.setAttribute("stroke","#49666a");path.setAttribute("stroke-width",String(values.length?Math.min(2,320/values.length):2));path.setAttribute("fill","none");
+        const defs=document.createElementNS(ns,"defs"),clip=document.createElementNS(ns,"clipPath"),rect=document.createElementNS(ns,"rect");
+        clip.id="library-played-clip";rect.id="library-played-width";rect.setAttribute("width","0");rect.setAttribute("height","80");clip.append(rect);defs.append(clip);
+        const played=path.cloneNode();played.setAttribute("stroke","#D4AA70");played.setAttribute("clip-path","url(#library-played-clip)");
+        wave.append(defs,path,played);
+    }
+    function progress(fraction){el("library-played-width")?.setAttribute("width",String(460*Math.max(0,Math.min(1,fraction))));}
+    function pointerFraction(e){const bounds=wave.getBoundingClientRect();return Math.max(0,Math.min(1,(e.clientX-bounds.left)/Math.max(1,bounds.width)));}
+    wave.onpointerdown=e=>{if(!seekable||!playbackDuration||e.button!==0)return;dragging=true;wave.setPointerCapture(e.pointerId);progress(pointerFraction(e));};
+    wave.onpointermove=e=>{if(dragging)progress(pointerFraction(e));};
+    wave.onpointercancel=()=>{dragging=false;};
+    wave.onpointerup=async e=>{if(!dragging)return;dragging=false;try{renderPlayback(await api.library_playback_seek(Math.round(pointerFraction(e)*playbackDuration)));}catch(error){el("count").textContent=error.message;}};
+    function renderPlayback(state){
+        if(!state)return;
+        playbackDuration=state.duration;seekable=state.seekable;
+        if(!dragging)progress(state.duration?state.position/state.duration:0);
+        el("play").textContent=state.playing||state.pending?"Ⅱ":"▶";
+        el("play").disabled=!state.track_id;
+        if(timeLabel)timeLabel.textContent=formatTime(state.position)+" / "+formatTime(state.duration);
+        if(state.error)el("play").title=state.error;else el("play").title="Riproduci / Pausa";
+    }
+    async function playManualQueue(tracks,start){
+        const playable=tracks.slice(start).filter(t=>t.available);
+        if(!playable.length)throw Error("Nessun brano disponibile");
+        const prefix=tracks.slice(0,start).filter(t=>t.available);
+        const snapshot=[...prefix,...playable];
+        await playTrack(playable[0]);
+        if(playbackId!==playable[0].id)return;
+        queue=snapshot;queueContext=null;queueOffset=0;queueTotal=snapshot.length;queueIndex=prefix.length;
+        shuffleReady=false;
+        if(shuffle){await api.library_shuffle_start(queueTotal,queueIndex);shuffleReady=true;}
+        updateQueueControls();
+    }
+    async function playTrack(track, keepQueue=false){
+        const serial=++playbackSerial;
+        playbackBusy=true;
+        try{
+            const state=await api.library_play(track.id);
+            if(serial!==playbackSerial)return;
+            playbackId=track.id;
+            endedHandled=false;
+            if(!keepQueue){queue=visibleTracks.slice();queueContext=visibleContext?{...visibleContext}:null;queueOffset=queueContext?.offset??0;queueTotal=queueContext?.total??queue.length;if(!queue.some(t=>t.id===track.id)){queue=[track];queueContext=null;queueOffset=0;queueTotal=1;}queueIndex=queue.findIndex(t=>t.id===track.id);}
+            if(!keepQueue){shuffleReady=false;if(shuffle){await api.library_shuffle_start(queueTotal,queueOffset+queueIndex);shuffleReady=true;}}
+            updateQueueControls();
+            el("title").textContent=track.title;el("artist").textContent=track.artist;
+            el("thumb").removeAttribute("src");drawWave([]);
+            api.library_playback_waveform(track.id).then(peaks=>{if(serial===playbackSerial)drawWave(peaks);}).catch(()=>{});
+            renderPlayback(state);
+            api.library_artwork(track.id).then(src=>{if(serial===playbackSerial&&src?.startsWith("data:image/jpeg;base64,"))el("thumb").src=src;}).catch(()=>{});
+        }catch(e){if(serial===playbackSerial)el("count").textContent=e.message;}
+        finally{if(serial===playbackSerial)playbackBusy=false;}
+    }
+    function updateQueueControls(){
+        const absolute=queueOffset+queueIndex;
+        el("prev").disabled=queueIndex<0||(!shuffle&&absolute<=0);
+        el("next").disabled=queueIndex<0||(!shuffle&&absolute>=queueTotal-1&&!repeat);
+    }
+    async function advance(direction){
+        if(advancing||playbackBusy||queueIndex<0)return;
+        let absolute=queueOffset+queueIndex+direction;
+        if(!shuffle){if(absolute>=queueTotal&&repeat)absolute=0;if(absolute<0||absolute>=queueTotal)return;}
+        advancing=true;
+        const serial=playbackSerial;
+        try{
+            if(shuffle){if(!shuffleReady){await api.library_shuffle_start(queueTotal,queueOffset+queueIndex);shuffleReady=true;}absolute=await api.library_shuffle_step(direction,repeat);if(absolute===null||serial!==playbackSerial)return;}
+            let items=queue, start=queueOffset;
+            if(absolute<start||absolute>=start+items.length){
+                if(!queueContext)return;
+                start=Math.floor(absolute/pageSize)*pageSize;
+                const c=queueContext;
+                const result=await api.library_tracks(c.query,c.filters,c.sort,c.descending,pageSize,start);
+                if(serial!==playbackSerial)return;
+                items=result.items;
+            }
+            const target=items[absolute-start];
+            if(!target)return;
+            await playTrack(target,true);
+            if(playbackSerial===serial+1&&playbackId===target.id){queue=items;queueOffset=start;queueIndex=absolute-start;updateQueueControls();}
+        }catch(e){el("count").textContent=e.message;}
+        finally{advancing=false;}
+    }
+    // The approved footer has no separate shuffle button; expose it through
+    // the existing repeat control's context menu until visual approval.
+    const shuffleToggle=async()=>{
+        if(advancing||playbackBusy)return;
+        shuffle=!shuffle;shuffleReady=false;
+        if(shuffle&&queueIndex>=0){try{await api.library_shuffle_start(queueTotal,queueOffset+queueIndex);shuffleReady=true;}catch(e){shuffle=false;el("count").textContent=e.message;}}
+        updateQueueControls();
+        if(repeatControl)repeatControl.title="Ripeti coda · Shuffle "+(shuffle?"attivo":"disattivo")+" (clic destro)";
+    };
+    el("prev").onclick=()=>advance(-1);
+    el("next").onclick=()=>advance(1);
+    const repeatControl=[...document.querySelectorAll("footer > span")].find(x=>x.textContent.trim()==="↻");
+    if(repeatControl){
+        repeatControl.setAttribute("role","button");repeatControl.tabIndex=0;
+        repeatControl.setAttribute("aria-pressed","false");repeatControl.title="Ripeti coda";
+        repeatControl.onclick=()=>{repeat=!repeat;repeatControl.setAttribute("aria-pressed",String(repeat));repeatControl.style.color=repeat?"#D4AA70":"";updateQueueControls();};
+        repeatControl.oncontextmenu=e=>{e.preventDefault();shuffleToggle();};
+        repeatControl.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();repeatControl.click();}};
+    }
+    el("play").onclick=async()=>{try{renderPlayback(await api.library_playback_toggle());}catch(e){el("count").textContent=e.message;}};
+    if(volume){
+        volume.min=0;volume.max=100;volume.value=75;
+        volume.oninput=()=>api.library_playback_volume(Number(volume.value)/100).catch(e=>{el("count").textContent=e.message;});
+    }
+    async function pollPlayback(){
+        try{if(playbackId&&!playbackBusy){const serial=playbackSerial;const state=await api.library_playback_status();if(serial===playbackSerial&&!playbackBusy){renderPlayback(state);if(state.ended&&!endedHandled){endedHandled=true;await advance(1);}}}}
+        catch(e){el("play").title=e.message;}
+        finally{setTimeout(pollPlayback,250);}
+    }
+    pollPlayback();
+    let analysisTimer=null;
+    async function monitorAnalysis(){
+        clearTimeout(analysisTimer);
+        try{
+            const state=await api.library_analysis_status();
+            if(state.status==="running"){
+                el("count").textContent="Analisi: "+state.percent+"% · "+state.completed+"/"+state.total;
+                analysisTimer=setTimeout(monitorAnalysis,750);
+            }else{
+                await refresh();
+                el("count").textContent+=" · Analisi: "+state.completed+"/"+state.total+" · Errori: "+state.failed;
+            }
+        }catch(e){el("count").textContent=e.message;}
+    }
+    // Temporary modal using the existing settings entry; no changes to the approved layout.
+    function discogsReset(trackId){
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px;max-width:85vw";
+        const title=document.createElement("h3");title.textContent="Ripristina metadati originali";
+        dialog.append(title);
+        const fields=[];
+        for(const [field,name] of Object.entries({title:"Titolo",artist:"Artista",album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"})){
+            const row=document.createElement("p"),label=document.createElement("label"),check=document.createElement("input");
+            check.type="checkbox";fields.push([field,check]);label.append(check,document.createTextNode(" "+name));row.append(label);dialog.append(row);
+        }
+        const status=document.createElement("p");status.setAttribute("role","status");
+        const confirm=document.createElement("button");confirm.textContent="Ripristina selezionati";
+        const close=document.createElement("button");close.textContent="Annulla";close.onclick=()=>dialog.close();
+        confirm.onclick=async()=>{
+            const chosen=fields.filter(([,c])=>c.checked).map(([f])=>f);
+            if(!chosen.length){status.textContent="Seleziona almeno un campo";return;}
+            confirm.disabled=true;
+            try{await api.discogs_reset(trackId,chosen);if(dialog.open)dialog.close();await refresh(trackId);}
+            catch(e){status.textContent=e.message;}finally{confirm.disabled=false;}
+        };
+        dialog.append(status,confirm,close);dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+        document.body.append(dialog);dialog.showModal();
+    }
+    async function discogsLookup(trackId){
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;width: min(720px,85vw);max-height:80vh;overflow:auto";
+        const heading=document.createElement("h3");heading.textContent="Ricerca metadati · Discogs";
+        const status=document.createElement("p");status.setAttribute("role","status");
+        const results=document.createElement("div");
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
+        dialog.append(heading,status,results,close);
+        dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+        document.body.append(dialog);dialog.showModal();
+        const button=(label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){status.textContent=e.message;}finally{b.disabled=false;}};return b;};
+        async function search(){
+            results.replaceChildren();status.textContent="Ricerca in corso…";
+            const releases=await api.discogs_search(trackId);
+            if(!dialog.open)return;
+            status.textContent=releases.length+" release trovate";
+            for(const release of releases){
+                const row=document.createElement("p");
+                row.append(button(String(release.release_display||release.title||release.external_id)+" · "+(release.year||"—"),()=>matches(release.external_id)));
+                results.append(row);
+            }
+        }
+        async function matches(id){
+            results.replaceChildren();status.textContent="Confronto versioni…";
+            const response=await api.discogs_candidates(trackId,id);
+            if(!dialog.open)return;
+            status.textContent=response.candidates.length+" versioni compatibili";
+            results.append(button("Torna alle release",search));
+            for(const candidate of response.candidates){
+                const row=document.createElement("p");
+                row.append(button(candidate.track.title+" · "+candidate.score+"/100"+(candidate.version_conflict?" · Versione differente":""),()=>showProposal(candidate,response.release)));
+                results.append(row);
+            }
+        }
+        function showProposal(candidate,release){
+            results.replaceChildren();status.textContent="Seleziona solo i campi da aggiornare";
+            results.append(button("Torna alle versioni",()=>matches(release.external_id)));
+            const imageUrl=release.images?.[0]?.url;
+            if(imageUrl){
+                const previewButton=button("Anteprima copertina",async()=>{
+                    const src=await api.discogs_artwork_preview(imageUrl);
+                    if(!dialog.open||!previewButton.isConnected)return;
+                    if(typeof src!=="string"||!src.startsWith("data:image/jpeg;base64,"))throw new Error("Anteprima non valida");
+                    const image=document.createElement("img");image.src=src;image.alt="Copertina release Discogs";image.style.cssText="display:block;max-width:220px;max-height:220px;object-fit:contain";
+                    previewButton.replaceWith(image);
+                });
+                results.append(previewButton);
+            }
+            const fields=[];
+            const names={title:"Titolo",artist:"Artista",album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"};
+            for(const change of candidate.proposal.changes){
+                const line=document.createElement("p"),label=document.createElement("label"),check=document.createElement("input");
+                check.type="checkbox";fields.push([change.field,check]);
+                label.append(check,document.createTextNode(" "+(names[change.field]||change.field)+": "+(change.current??"—")+" → "+change.proposed));line.append(label);results.append(line);
+            }
+            if(!fields.length){status.textContent="Nessuna differenza nei metadati";return;}
+            results.append(button("Conferma campi selezionati",async()=>{
+                const chosen=fields.filter(([,check])=>check.checked).map(([field])=>field);
+                if(!chosen.length){status.textContent="Seleziona almeno un campo";return;}
+                await api.discogs_confirm(candidate.proposal_id,chosen);
+                if(dialog.open)dialog.close();
+                await refresh(trackId);
+            }));
+        }
+        try{await search();}catch(e){status.textContent=e.message;}
+    }
+    function discogsSettings(){
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;max-width:90vw";
+        const title=document.createElement("h3");title.textContent="Impostazioni Discogs";
+        const token=document.createElement("input");token.type="password";token.placeholder="Personal Access Token";token.autocomplete="off";token.setAttribute("aria-label","Token Discogs");
+        const remember=document.createElement("input");remember.type="checkbox";
+        const label=document.createElement("label");label.append(remember,document.createTextNode(" Ricorda su questo PC"));
+        const status=document.createElement("p");status.setAttribute("role","status");
+        const controls=document.createElement("div");controls.className="actions";
+        let busy=false;
+        const action=(name,fn)=>{const b=document.createElement("button");b.textContent=name;b.onclick=async()=>{if(busy)return;busy=true;for(const x of controls.children)x.disabled=true;try{await fn();if(name!=="Verifica connessione")await update();}catch(e){status.textContent=e.message;}finally{token.value="";busy=false;for(const x of controls.children)x.disabled=false;}};controls.append(b);};
+        async function update(){const s=await api.discogs_status();status.textContent=s.configured?"Token configurato (connessione non verificata)":"Discogs non configurato";}
+        action("Configura",()=>api.discogs_configure(token.value,remember.checked));
+        action("Verifica connessione",async()=>{const result=await api.discogs_verify();if(result.verified)status.textContent="Connessione verificata";});
+        action("Recupera",()=>api.discogs_restore());
+        action("Disconnetti",()=>api.discogs_disconnect());
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
+        dialog.append(title,token,document.createElement("br"),label,status,controls,close);
+        dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
+        document.body.append(dialog);dialog.showModal();update().catch(e=>status.textContent=e.message);
+    }
+    const settings=document.querySelector("header > span:last-child");
+    if(settings){settings.setAttribute("role","button");settings.tabIndex=0;settings.title="Impostazioni Discogs";settings.onclick=discogsSettings;settings.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();discogsSettings();}};}
+    let searchTimer;
+    el("search").oninput=()=>{offset=0;++generation;clearTimeout(searchTimer);searchTimer=setTimeout(refresh,180);};
+    const keys=[null,"title","artist","album","label","genre","bpm","key",null,"rating","year"];
+    el("head").querySelectorAll("th").forEach((th,i)=>{if(keys[i])th.onclick=()=>{descending=sort===keys[i]?!descending:false;sort=keys[i];offset=0;refresh();};});
+    document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => {
+        const mode = b.dataset.mode;
+        const changingUnit = sidebarSection || document.body.classList.contains("immersive") !== (mode === "immersive");
+        if (changingUnit) offset = 0;
+        sidebarSection = null;
+        setMode(mode);
+        refresh();
+        const request = generation;
+        api.library_mode(mode).catch(e => { if (request === generation) el("count").textContent = e.message; });
+    });
+    const selects=el("filters").querySelectorAll("select");
+    async function populate(index, section, field) {
+        try {
+            const result=await api.library_groups(section,"",100,0);
+            const retained=selects[index].value;
+            selects[index].options.length=1;
+            for(const item of result.items){
+                const value=item[field];
+                if(value===null || value===undefined || value==="") continue;
+                const option=document.createElement("option");option.value=String(value);option.textContent=String(value);selects[index].append(option);
+            }
+            if(retained && !Array.from(selects[index].options).some(o=>o.value===retained)){
+                const option=document.createElement("option");option.value=retained;option.textContent=retained;selects[index].append(option);
+            }
+            selects[index].value=retained;
+            selects[index].onchange=()=>{delete sectionFilters[field];if(selects[index].selectedIndex)filters[field]=field==="year"?Number(selects[index].value):selects[index].value;else delete filters[field];offset=0;refresh();};
+        }catch(e){el("count").textContent=e.message;}
+    }
+    async function refreshFilterOptions(){await Promise.all([populate(1,"genre","genre"),populate(4,"label","label"),populate(5,"year","year")]);}
+    refreshFilterOptions();
+    for(const [index,field,values] of [[3,"key",Array.from({length:24},(_,i)=>String(Math.floor(i/2)+1)+(i%2?"B":"A"))],[6,"rating",[0,1,2,3,4,5]]]){
+        for(const value of values){const o=document.createElement("option");o.value=String(value);o.textContent=String(value);selects[index].append(o);}
+        selects[index].onchange=()=>{if(selects[index].selectedIndex)filters[field]=field==="rating"?Number(selects[index].value):selects[index].value;else delete filters[field];offset=0;refresh();};
+    }
+    const bpmFilter=selects[2];
+    bpmFilter.onmousedown=e=>{e.preventDefault();openBpmFilter();};
+    bpmFilter.onkeydown=e=>{if(["Enter"," ","ArrowDown"].includes(e.key)){e.preventDefault();openBpmFilter();}};
+    function openBpmFilter(){
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px";
+        const fields=["bpm_min","bpm_max"].map((key,i)=>{
+            const label=document.createElement("label"),input=document.createElement("input");
+            input.type="text";input.inputMode="decimal";input.placeholder="Nessun limite";input.value=filters[key]??"";
+            label.append(document.createTextNode(i?"A BPM ":"Da BPM "),input);dialog.append(label,document.createElement("br"));return input;
+        });
+        const status=document.createElement("p"),apply=document.createElement("button"),close=document.createElement("button");
+        apply.textContent="Applica";close.textContent="Annulla";close.onclick=()=>dialog.close();
+        apply.onclick=()=>{
+            try{
+                const [lo,hi]=fields.map(x=>readBpm(x.value));
+                if(lo!==null&&hi!==null&&lo>hi)throw Error("Il minimo supera il massimo");
+                delete filters.bpm_min;delete filters.bpm_max;delete filters.bpm_before;
+                if(lo!==null)filters.bpm_min=lo;if(hi!==null)filters.bpm_max=hi;
+                bpmFilter.options[0].textContent=lo===null&&hi===null?"BPM":(lo??"—")+" – "+(hi??"—")+" BPM";
+                offset=0;dialog.close();refresh();
+            }catch(e){status.textContent=e.message;}
+        };
+        dialog.append(status,apply,close);dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
+    }
+    const pagination=document.createElement("span");
+    const previous=document.createElement("button"), next=document.createElement("button");
+    previous.textContent="‹";next.textContent="›";previous.title="Pagina precedente";next.title="Pagina successiva";
+    previous.onclick=()=>{if(offset>0){offset=Math.max(0,offset-pageSize);refresh();}};
+    next.onclick=()=>{if(offset+pageSize<total){offset+=pageSize;refresh();}};
+    pagination.append(previous,next);el("count").after(pagination);
+    const navButtons=el("nav").querySelectorAll("button");
+    const sections=[null,"artist","release",null,"label","genre","year"];
+    navButtons.forEach((button, index) => {
+        button.disabled = false;
+        button.removeAttribute("title");
+        button.onclick = () => {
+            sectionFilters = {};
+            sidebarSection = sections[index];
+            offset = 0;
+            navButtons.forEach(b => b.classList.toggle("active", b === button));
+            if (sidebarSection) setMode("hybrid");
+            refresh();
+        };
+    });
+    for(const button of el("lists").querySelectorAll("button")){
+        if(button.textContent.trim().toLowerCase().startsWith("preferiti")){
+            button.disabled=false;button.removeAttribute("title");
+            button.oncontextmenu=e=>{e.preventDefault();exportPlaylist("favorites");};
+            button.onclick=()=>{sectionFilters={favorite:1};sidebarSection=null;offset=0;sort="artist";descending=false;setMode("hybrid");refresh();};
+            continue;
+        }
+        const tag=button.textContent.trim().toLowerCase().match(/^(revelation|timeless)\b/)?.[1];
+        if(!tag)continue;
+        button.oncontextmenu=e=>{e.preventDefault();exportPlaylist(tag);};
+        button.disabled=false;button.removeAttribute("title");
+        button.onclick=()=>{
+            sectionFilters={[tag]:true};sidebarSection=null;offset=0;
+            sort=tag+"_assigned";descending=true;setMode("hybrid");refresh();
+        };
+    }
+    // Manual playlist management uses the existing sidebar and temporary dialogs.
+    const createPlaylist=document.createElement("button");
+    createPlaylist.textContent="+ Nuova playlist";
+    createPlaylist.onclick=async()=>{
+        const name=prompt("Nome playlist");if(name===null)return;
+        try{await api.library_playlist_edit("create",[name]);await reloadManualPlaylists();}catch(e){el("count").textContent=e.message;}
+    };
+    el("lists").append(createPlaylist);
+    async function reloadManualPlaylists(){
+        try{
+            const entries=await api.library_playlists();
+            el("lists").querySelectorAll("[data-manual-playlist]").forEach(b=>b.remove());
+            for(const entry of entries){
+                const button=document.createElement("button");button.dataset.manualPlaylist=entry.id;
+                button.textContent=entry.name+" · "+entry.count;
+                button.onclick=()=>openManualPlaylist(entry);
+                el("lists").insertBefore(button,createPlaylist);
+            }
+        }catch(e){el("count").textContent=e.message;}
+    }
+    async function exportPlaylist(kind,id=null){
+        try{
+            const destination=await api.library_pick_playlist_destination();
+            if(!destination)return;
+            const relative=confirm("Usare percorsi relativi? OK: relativi · Annulla: assoluti");
+            const result=await api.library_export_playlist(kind,id,destination,relative);
+            alert("Brani esportati: "+result.exported+" · Esclusi: "+result.skipped);
+        }catch(e){alert("Esportazione non riuscita: "+e.message);}
+    }
+    async function openManualPlaylist(entry){
+        try{
+            const tracks=await api.library_playlist_edit("details",[entry.id]);
+            const ids=tracks.map(t=>t.id);
+            const dialog=document.createElement("dialog");dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:20px;max-height:80vh;overflow:auto";
+            const heading=document.createElement("h3");heading.textContent=entry.name+" · "+ids.length+" brani";dialog.append(heading);
+            const command=(label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=async()=>{try{await fn();}catch(e){el("count").textContent=e.message;}};dialog.append(b);};
+            command("Rinomina",async()=>{const name=prompt("Nome playlist",entry.name);if(name===null)return;await api.library_playlist_edit("rename",[entry.id,name]);dialog.close();await reloadManualPlaylists();});
+            command("Elimina",async()=>{if(!confirm("Eliminare la playlist senza eliminare i brani?"))return;await api.library_playlist_edit("delete",[entry.id]);dialog.close();await reloadManualPlaylists();});
+            command("Aggiungi selezione",async()=>{if(!selection.size)throw Error("Selezionare prima i brani");await api.library_playlist_edit("add",[entry.id,[...selection]]);dialog.close();await reloadManualPlaylists();});
+            const order=tracks.map((_,i)=>i);
+            const list=document.createElement("ol");
+            let dragged=null;
+            function renderOrder(){
+                list.replaceChildren();
+                order.forEach((original,index)=>{
+                    const track=tracks[original],row=document.createElement("li");
+                    row.draggable=true;row.style.cursor="grab";
+                    const label=document.createElement("span");label.textContent=track.artist+" — "+track.title+(track.available?"":" (offline)");row.append(label);
+                    row.ondblclick=async()=>{if(!track.available)return;dialog.close();try{await playManualQueue(order.map(i=>tracks[i]),index);}catch(e){el("count").textContent=e.message;}};
+                    row.ondragstart=e=>{dragged=index;e.dataTransfer.setData("text/plain",String(index));e.dataTransfer.effectAllowed="move";};
+                    row.ondragover=e=>{e.preventDefault();e.dataTransfer.dropEffect="move";};
+                    row.ondrop=e=>{e.preventDefault();if(dragged===null)return;const [moved]=order.splice(dragged,1);order.splice(index,0,moved);dragged=null;renderOrder();};
+                    row.ondragend=()=>{dragged=null;};
+                    for(const delta of [-1,1]){
+                        const move=document.createElement("button");move.textContent=delta<0?"↑":"↓";move.disabled=index+delta<0||index+delta>=order.length;
+                        move.onclick=()=>{[order[index],order[index+delta]]=[order[index+delta],order[index]];renderOrder();};row.append(move);
+                    }
+                    const remove=document.createElement("button");remove.textContent="Rimuovi";remove.onclick=async()=>{
+                        if(!confirm("Rimuovere il brano dalla playlist?"))return;
+                        try{await api.library_playlist_edit("remove",[entry.id,[original],ids]);dialog.close();await reloadManualPlaylists();await openManualPlaylist(entry);}catch(e){el("count").textContent=e.message;}
+                    };row.append(remove);list.append(row);
+                });
+            }
+            renderOrder();dialog.append(list);
+            command("Esporta M3U8",async()=>{dialog.close();await exportPlaylist("manual",entry.id);});
+            command("Riproduci playlist",async()=>{dialog.close();await playManualQueue(order.map(i=>tracks[i]),0);});
+
+            command("Salva ordine",async()=>{await api.library_playlist_edit("reorder",[entry.id,order,ids]);dialog.close();await reloadManualPlaylists();});
+            command("Chiudi",()=>dialog.close());
+            dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
+        }catch(e){el("count").textContent=e.message;}
+    }
+    reloadManualPlaylists();
+    const createCollection=document.createElement("button");
+    createCollection.textContent="+ Nuova raccolta";
+    createCollection.onclick=async()=>{
+        const name=prompt("Nome raccolta");if(name===null)return;
+        try{await api.library_collection_edit("create",[name]);await reloadCollections();}catch(e){el("count").textContent=e.message;}
+    };
+    el("folders").append(createCollection);
+    async function reloadCollections(){
+        try{
+            const entries=await api.library_collections();
+            el("folders").querySelectorAll("[data-collection]").forEach(b=>b.remove());
+            for(const entry of entries){
+                const b=document.createElement("button");b.dataset.collection=entry.id;b.textContent=entry.name+" · "+entry.count;
+                b.onclick=()=>openCollection(entry);el("folders").insertBefore(b,createCollection);
+            }
+        }catch(e){el("count").textContent=e.message;}
+    }
+    async function openCollection(entry){
+        try{
+            const members=await api.library_collection_edit("items",[entry.id]);
+            const all=await api.library_playlists();
+            const included=new Set(members.map(p=>p.id));
+            const dialog=document.createElement("dialog");dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:20px;max-height:80vh;overflow:auto";
+            const heading=document.createElement("h3");heading.textContent=entry.name;dialog.append(heading);
+            const status=document.createElement("p");dialog.append(status);
+            const command=(label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=async()=>{try{await fn();}catch(e){status.textContent=e.message;}};dialog.append(b);};
+            for(const playlist of all){
+                const row=document.createElement("div"),check=document.createElement("input"),label=document.createElement("label");
+                check.type="checkbox";check.checked=included.has(playlist.id);
+                check.onchange=async()=>{const enabled=check.checked;check.disabled=true;try{await api.library_collection_edit("assign",[entry.id,playlist.id,enabled]);await reloadCollections();}catch(e){check.checked=!enabled;status.textContent=e.message;}finally{check.disabled=false;}};
+                label.append(check,document.createTextNode(playlist.name));row.append(label);
+                const open=document.createElement("button");open.textContent="Apri";open.onclick=()=>{dialog.close();openManualPlaylist(playlist);};row.append(open);dialog.append(row);
+            }
+            command("Rinomina",async()=>{const name=prompt("Nome raccolta",entry.name);if(name===null)return;await api.library_collection_edit("rename",[entry.id,name]);dialog.close();await reloadCollections();});
+            command("Elimina",async()=>{if(!confirm("Eliminare la raccolta mantenendo le playlist?"))return;await api.library_collection_edit("delete",[entry.id]);dialog.close();await reloadCollections();});
+            command("Chiudi",()=>dialog.close());
+            dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
+        }catch(e){el("count").textContent=e.message;}
+    }
+    reloadCollections();
+    const createSmart=document.createElement("button");
+    createSmart.textContent="+ Salva filtri come playlist intelligente";
+    createSmart.onclick=async()=>{
+        const name=prompt("Nome playlist intelligente");if(name===null)return;
+        try{
+            const rules={search:el("search").value,filters:{...filters,...sectionFilters},sort,descending};
+            await api.library_smart_edit("save",[name,rules]);await reloadSmart();
+        }catch(e){el("count").textContent=e.message;}
+    };
+    el("lists").append(createSmart);
+    async function reloadSmart(){
+        try{
+            const entries=await api.library_smart_playlists();
+            el("lists").querySelectorAll("[data-smart-playlist]").forEach(b=>b.remove());
+            for(const entry of entries){
+                const b=document.createElement("button");b.dataset.smartPlaylist=entry.id;b.textContent="◇ "+entry.name;
+                b.onclick=()=>{
+                    for(const key of Object.keys(filters))delete filters[key];
+                    Object.assign(filters,entry.rules.filters);
+                    sectionFilters={};sidebarSection=null;offset=0;
+                    el("search").value=entry.rules.search;sort=entry.rules.sort;descending=entry.rules.descending;
+                    setMode("hybrid");refresh();
+                };
+                b.oncontextmenu=async e=>{
+                    e.preventDefault();
+                    const action=prompt("1: Rinomina · 2: Aggiorna con i filtri correnti · 3: Elimina · 4: Esporta M3U8");
+                    try{
+                        if(action==="4"){await exportPlaylist("smart",entry.id);return;}
+                        if(action==="1"){const name=prompt("Nome",entry.name);if(name!==null)await api.library_smart_edit("save",[name,entry.rules,entry.id]);}
+                        if(action==="2"&&confirm("Sostituire le regole della playlist?"))await api.library_smart_edit("save",[entry.name,{search:el("search").value,filters:{...filters,...sectionFilters},sort,descending},entry.id]);
+                        if(action==="3"&&confirm("Eliminare la playlist intelligente?"))await api.library_smart_edit("delete",[entry.id]);
+                        await reloadSmart();
+                    }catch(err){el("count").textContent=err.message;}
+                };
+                el("lists").insertBefore(b,createSmart);
+            }
+        }catch(e){el("count").textContent=e.message;}
+    }
+    reloadSmart();
+    const tagFilter=selects[0];
+    for(const [value,label] of [["revelation","Revelation"],["timeless","Timeless"],["both","Revelation + Timeless"],["neither","Senza tag"]]){
+        const option=document.createElement("option");option.value=value;option.textContent=label;tagFilter.append(option);
+    }
+    tagFilter.onchange=()=>{
+        delete filters.revelation;delete filters.timeless;
+        const value=tagFilter.value;
+        if(value==="revelation"||value==="both")filters.revelation=true;
+        if(value==="timeless"||value==="both")filters.timeless=true;
+        if(value==="neither"){filters.revelation=false;filters.timeless=false;}
+        offset=0;refresh();
+    };
+    const importButton = document.createElement("button");
+    importButton.textContent = "+ Importa cartella";
+    importButton.title = "Le cartelle importate vengono monitorate automaticamente; i singoli file no.";
+    el("nav").append(importButton);
+    let importing = false;
+    async function importFolders(folders) {
+        if (importing || !folders.length) return;
+        importing = true;
+        importButton.disabled = true;
+        const totals = {added:0, updated:0, unchanged:0, errors:0, duplicates:0};
+        try {
+            for (const folder of folders) {
+                el("count").textContent = "Importazione in corso…";
+                try {
+                    const report = await api.library_import_folder(folder);
+                    for (const key of ["added","updated","unchanged"]) totals[key] += report[key];
+                    totals.errors += report.errors.length;
+                    totals.duplicates += report.duplicates.length;
+                } catch (e) {
+                    totals.errors++;
+                    console.error(e);
+                }
+            }
+            sidebarSection = null; sectionFilters = {}; filters = {}; offset = 0;
+            el("search").value = "";
+            for(const select of selects) select.selectedIndex=0;
+            setMode("hybrid");
+            await refreshFilterOptions();
+            await refresh();
+            alert("Importazione completata: " + totals.added + " aggiunti, " +
+                totals.updated + " aggiornati, " + totals.unchanged + " invariati, " +
+                totals.errors + " errori, " + totals.duplicates + " possibili duplicati.");
+        } finally {
+            importing = false;
+            importButton.disabled = false;
+        }
+    }
+    importButton.onclick = async () => {
+        if (importing) return;
+        try {
+            const folder = await api.pick_folder();
+            if (folder) await importFolders([folder]);
+        } catch(e) { el("count").textContent = e.message; }
+    };
+    window.audioNativeDrop = paths => {
+        if (importing) { alert("Importazione già in corso."); return; }
+        if (Array.isArray(paths)) importFolders([...new Set(paths)]).catch(e => {
+            el("count").textContent = e.message;
+        });
+    };
+    const monitorButton=document.createElement("button");
+    monitorButton.textContent="Cartelle monitorate";
+    el("nav").append(monitorButton);
+    monitorButton.onclick=async()=>{
+        try{
+            const dialog=document.createElement("dialog");
+            dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:20px;max-width:75vw;max-height:80vh;overflow:auto";
+            const heading=document.createElement("h3");heading.textContent="Cartelle monitorate";
+            const explanation=document.createElement("p");explanation.textContent="Aggiornamento automatico ogni 60 secondi. Rimuovere una cartella dal monitoraggio non elimina i brani.";
+            const list=document.createElement("div");
+            const render=async()=>{
+                const result=await api.library_monitor_status();
+                list.replaceChildren();
+                if(!result.folders.length)list.textContent="Nessuna cartella monitorata.";
+                for(const folder of result.folders){
+                    const row=document.createElement("p");row.textContent=folder.path+" — "+folder.status+" ";
+                    const remove=document.createElement("button");remove.textContent="Interrompi monitoraggio";
+                    remove.onclick=async()=>{remove.disabled=true;try{await api.library_monitor_remove(folder.path);await render();}catch(e){remove.disabled=false;el("count").textContent=e.message;}};
+                    row.append(remove);list.append(row);
+                }
+            };
+            await render();
+            const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
+            dialog.append(heading,explanation,list,close);
+            dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+            document.body.append(dialog);dialog.showModal();
+        }catch(e){el("count").textContent=e.message;}
+    };
+    let monitorRevision=0, pollingMonitor=false;
+    async function pollMonitor(){
+        if(pollingMonitor || importing || document.querySelector("dialog[open]") || selection.size>1)return;
+        pollingMonitor=true;
+        try{
+            const status=await api.library_monitor_status();
+            if(status.revision!==monitorRevision && !importing && !document.querySelector("dialog[open]") && selection.size<=1){
+                await refreshFilterOptions();
+                await refresh(selected);
+                monitorRevision=status.revision;
+            }
+        }catch(e){console.error("Monitoraggio libreria:",e);}
+        finally{pollingMonitor=false;}
+    }
+    pollMonitor();
+    setInterval(pollMonitor,5000);
+    refresh();
+}
+prepareMusicLibrary();
+if (window.pywebview?.api) startMusicLibrary();
+else window.addEventListener("pywebviewready", startMusicLibrary, {once:true});
