@@ -9,7 +9,7 @@ import shutil
 
 # Environment packages are not necessarily part of the frozen application.
 RUNTIME = ("PySide6", "PySide6-Essentials", "PySide6-Addons", "shiboken6",
-           "mutagen", "numpy", "Pillow")
+           "tinytag", "numpy", "Pillow")
 BUILD = ("pyinstaller", "pyinstaller-hooks-contrib")
 
 def sha256(path):
@@ -70,13 +70,13 @@ def main():
         "# Distribution review: NOT CLEARED\n\n"
         "This is an inventory of wheel metadata, available notices and frozen files. "
         "It does not establish licensing compliance. No executable is included.\n\n"
-        "- Mutagen: GPL-2.0-or-later; resolve combined-distribution terms or replace and test.\n"
+        "- TinyTag: MIT; preserve upstream copyright and license in the distribution.\n"
         "- Qt/PySide: identify included modules, Qt WebEngine/Chromium and multimedia dependencies; "
         "verify exact corresponding source, notices and LGPL/GPL obligations.\n"
         "- External FFmpeg/FFprobe are not bundled; audit any later exact engine distribution.\n"
         "- Review NumPy, Pillow and bundled native libraries, Python and Jost notices.\n"
         "- No new license is granted for AudioStudio original code.\n\n"
-        "References: https://pypi.org/project/mutagen/1.47.0/\n"
+        "References: https://pypi.org/project/tinytag/2.1.2/\n"
         "https://doc.qt.io/qt-6.8/licensing.html\n"
         "https://ffmpeg.org/legal.html\n",
         encoding="utf-8")

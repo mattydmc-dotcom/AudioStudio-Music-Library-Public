@@ -4,7 +4,8 @@ import io
 import os
 import tempfile
 from pathlib import Path
-import mutagen
+from tinytag import TinyTagException
+from .metadata import read_tag
 from PIL import Image, ImageOps
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -12,17 +13,17 @@ MAX_PIXELS = 40_000_000
 
 def candidates(path):
     path = Path(path)
-    audio = mutagen.File(path)
-    if audio is not None:
-        pictures = sorted(getattr(audio, "pictures", []), key=lambda p: p.type != 3)
-        for picture in pictures:
-            yield picture.data
-        tags = audio.tags or {}
-        if hasattr(tags, "getall"):
-            for picture in sorted(tags.getall("APIC"), key=lambda p: p.type != 3):
-                yield picture.data
-        for picture in tags.get("covr", []):
-            yield bytes(picture)
+    try:
+        images = read_tag(path, image=True, duration=False).images
+    except (TinyTagException, ValueError):
+        images = None
+    if images is not None:
+        for pic in (images.front_cover, images.back_cover, images.media):
+            if pic is not None:
+                yield pic.data
+        for pictures in images.other.values():
+            for pic in pictures:
+                yield pic.data
     files = sorted(path.parent.iterdir(), key=lambda p: p.name.casefold())
     for stem in ("cover", "folder", "front", "artwork"):
         for item in files:
