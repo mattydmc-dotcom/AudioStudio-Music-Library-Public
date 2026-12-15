@@ -30,6 +30,57 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name AudioStudioMusicLibrary --paths . --paths web_desktop --collect-submodules music_library --add-data "web_desktop/music_library.html;web_desktop" --add-data "web_desktop/music_library_live.js;web_desktop" --add-data "web_desktop/assets;web_desktop/assets" web_desktop/qt_desktop.py
           if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
           New-Item -ItemType File -Path dist/AudioStudioMusicLibrary/portable.flag -Force | Out-Null
+      - name: Acquire and test LGPL shared FFmpeg engines (CI only)
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest'
+          $asset = @($release.assets | Where-Object { $_.name -eq 'ffmpeg-master-latest-win64-lgpl-shared.zip' })
+          if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[a-fA-F0-9]{64}
+        shell: pwsh
+        run: |
+          $marker = Join-Path $env:RUNNER_TEMP 'music-library-ready.txt'
+          Remove-Item $marker, ([IO.Path]::ChangeExtension($marker,'.log')) -ErrorAction SilentlyContinue
+          $exe = (Resolve-Path dist/AudioStudioMusicLibrary/AudioStudioMusicLibrary.exe).Path
+          $p = Start-Process -FilePath $exe -ArgumentList @('--library-smoke-test', ('"' + $marker + '"')) -PassThru
+          if (!$p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'Music Library startup timed out' }
+          if ($p.ExitCode -ne 0 -or !(Test-Path $marker)) {
+            $log = [IO.Path]::ChangeExtension($marker,'.log')
+            if (Test-Path $log) { Get-Content $log }
+            throw 'Music Library startup failed'
+          }
+          if ((Get-Content $marker -Raw).Trim() -ne 'LIBRARY_READY') { throw 'Music Library readiness check failed' }
+      - name: Inventory actual Windows bundle and wheel notices
+        run: python scripts/distribution_audit.py dist/AudioStudioMusicLibrary distribution-audit
+      - name: Upload text-only distribution audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: music-library-distribution-audit
+          path: distribution-audit/
+          if-no-files-found: error
+          retention-days: 7
+      # No public binary artifacts before dependency and engine distribution review.
+) { throw 'Missing verified upstream digest' }
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-lgpl.zip'
+          Invoke-WebRequest $asset[0].browser_download_url -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $asset[0].digest.Substring(7)) { throw 'FFmpeg checksum mismatch' }
+          $unpack = Join-Path $env:RUNNER_TEMP 'ffmpeg-lgpl'
+          Expand-Archive $zip $unpack -Force
+          $exe = @(Get-ChildItem $unpack -Recurse -Filter ffmpeg.exe)
+          if ($exe.Count -ne 1) { throw 'Unexpected FFmpeg archive layout' }
+          $engine = 'dist/AudioStudioMusicLibrary/Engine'
+          New-Item -ItemType Directory -Force $engine | Out-Null
+          Copy-Item (Join-Path $exe[0].Directory.FullName '*') $engine -Recurse -Force
+          $ffmpeg = Join-Path $engine 'ffmpeg.exe'
+          $ffprobe = Join-Path $engine 'ffprobe.exe'
+          $config = & $ffmpeg -buildconf 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $config -match '--enable-(gpl|nonfree)') { throw 'Unexpected FFmpeg configuration' }
+          $wav = Join-Path $env:RUNNER_TEMP 'engine-test.wav'
+          & $ffmpeg -v error -y -f lavfi -i 'sine=frequency=440:duration=1' $wav
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg audio test failed' }
+          & $ffprobe -v error -show_format -of json $wav
+          if ($LASTEXITCODE -ne 0) { throw 'FFprobe audio test failed' }
+          $asset[0] | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $engine 'upstream-asset.json')
+          $config | Set-Content (Join-Path $engine 'buildconf.txt')
       - name: Run packaged library smoke test
         shell: pwsh
         run: |
