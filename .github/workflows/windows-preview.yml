@@ -44,4 +44,13 @@ jobs:
             throw 'Music Library startup failed'
           }
           if ((Get-Content $marker -Raw).Trim() -ne 'LIBRARY_READY') { throw 'Music Library readiness check failed' }
+      - name: Inventory actual Windows bundle and wheel notices
+        run: python scripts/distribution_audit.py dist/AudioStudioMusicLibrary distribution-audit
+      - name: Upload text-only distribution audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: music-library-distribution-audit
+          path: distribution-audit/
+          if-no-files-found: error
+          retention-days: 7
       # No public binary artifacts before dependency and engine distribution review.

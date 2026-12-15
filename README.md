@@ -20,6 +20,6 @@ Il programma può usare FFmpeg e FFprobe forniti dall'utente nella cartella `Eng
 I token Discogs sono inseriti dall'utente a runtime, non inclusi nel sorgente. I dati della libreria e gli audio restano locali. La modalità portable usa il file `portable.flag` accanto all'eseguibile.
 
 ## Stato della distribuzione
-La CI pubblica verifica il sorgente e compila una preview di prova su Windows. Non pubblica ancora un binario scaricabile: l'inventario licenze e il pacchetto FFmpeg/FFprobe devono essere completati prima della distribuzione. Il repository non contiene materiale audio né copertine di terzi. Jost è fornito con la licenza OFL in `web_desktop/assets/OFL-Jost.txt`.
+La CI pubblica verifica il sorgente e compila una preview di prova su Windows. Non pubblica ancora un binario scaricabile: l'inventario licenze e il pacchetto FFmpeg/FFprobe devono essere completati prima della distribuzione. La CI genera un inventario testuale dei pacchetti, degli avvisi disponibili e degli hash dei file congelati. Non costituisce autorizzazione alla distribuzione e non contiene il binario. Il repository non contiene materiale audio né copertine di terzi. Jost è fornito con la licenza OFL in `web_desktop/assets/OFL-Jost.txt`.
 
 Il codice originale resta soggetto ai diritti del titolare; non è stata scelta una licenza di riutilizzo. Le dipendenze mantengono le proprie licenze.
