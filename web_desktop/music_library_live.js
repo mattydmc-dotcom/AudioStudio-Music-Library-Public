@@ -644,6 +644,23 @@ function startMusicLibrary() {
         try{await api.library_playlist_edit("create",[name]);await reloadManualPlaylists();}catch(e){el("count").textContent=e.message;}
     };
     el("lists").append(createPlaylist);
+    const mobileExport=document.createElement("button");
+    mobileExport.textContent="Esporta per Mobile";
+    mobileExport.onclick=async()=>{
+        const ids=selection.size?[...selection]:null;
+        if(!confirm(ids?"Esportare "+ids.length+" brani selezionati per l’iPhone?":"Esportare tutti i brani disponibili per l’iPhone?"))return;
+        try{
+            const destination=await api.library_pick_mobile_destination();
+            if(!destination)return;
+            mobileExport.disabled=true;
+            mobileExport.textContent="Esportazione Mobile…";
+            const result=await api.library_export_mobile(destination,ids);
+            alert("Brani esportati: "+result.exported+" · Playlist: "+result.playlists+" · Esclusi: "+result.skipped);
+        }catch(e){alert("Esportazione Mobile non riuscita: "+e.message);}
+        finally{mobileExport.disabled=false;mobileExport.textContent="Esporta per Mobile";}
+    };
+    el("lists").append(mobileExport);
+
     async function reloadManualPlaylists(){
         try{
             const entries=await api.library_playlists();

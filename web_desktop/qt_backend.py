@@ -162,6 +162,16 @@ class DesktopBridge:
         from music_library.playlist_export import export
         return export(self._library_api().model.catalog,kind,identifier,destination,relative)
 
+    def library_pick_mobile_destination(self):
+        path = QFileDialog.getSaveFileName(self._window, "Esporta per AudioStudio Mobile", "Music Library.aslibrary", "AudioStudio Library (*.aslibrary)")[0]
+        if not path:
+            return None
+        return path if path.lower().endswith(".aslibrary") else path+".aslibrary"
+
+    def library_export_mobile(self, destination, track_ids=None):
+        from music_library.mobile_package import export
+        return export(self._library_api().model.catalog, destination, track_ids, self.library_artwork)
+
     def library_smart_playlists(self):
         from music_library.smart_playlists import list_playlists
         return list_playlists(self._library_api().model.catalog)
@@ -278,5 +288,3 @@ class DesktopBridge:
             return {"ok": False, "error": str(exc)}
     def pick_folder(self):
         return QFileDialog.getExistingDirectory(self._window, "Seleziona cartella") or None
-
-
