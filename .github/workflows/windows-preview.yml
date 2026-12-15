@@ -73,6 +73,23 @@ jobs:
           if ((Get-Content $marker -Raw).Trim() -ne 'LIBRARY_READY') { throw 'Music Library readiness check failed' }
       - name: Inventory actual Windows bundle and wheel notices
         run: python scripts/distribution_audit.py dist/AudioStudioMusicLibrary distribution-audit
+      - name: Preserve engine provenance and upstream notices in audit
+        shell: pwsh
+        run: |
+          $target = 'distribution-audit/ffmpeg'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Copy-Item 'dist/AudioStudioMusicLibrary/Engine/upstream-asset.json' $target
+          Copy-Item 'dist/AudioStudioMusicLibrary/Engine/buildconf.txt' $target
+          $root = Join-Path $env:RUNNER_TEMP 'ffmpeg-lgpl'
+          $notices = @(Get-ChildItem $root -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|README|COPYRIGHT)' })
+          $i = 0
+          foreach ($notice in $notices) {
+            $i++
+            Copy-Item $notice.FullName (Join-Path $target ("$i-" + $notice.Name))
+          }
+          & 'dist/AudioStudioMusicLibrary/Engine/ffmpeg.exe' -version | Set-Content (Join-Path $target 'version.txt')
+          & 'dist/AudioStudioMusicLibrary/Engine/ffmpeg.exe' -L | Set-Content (Join-Path $target 'license.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'Engine license report failed' }
       - name: Upload text-only distribution audit
         uses: actions/upload-artifact@v4
         with:
