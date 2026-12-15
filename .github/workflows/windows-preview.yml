@@ -27,7 +27,7 @@ jobs:
       - name: Freeze standalone application
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onedir --windowed --name AudioStudioMusicLibrary --paths . --paths web_desktop --exclude-module PySide6.Qt3DCore --exclude-module PySide6.Qt3DRender --exclude-module PySide6.Qt3DAnimation --exclude-module PySide6.Qt3DExtras --exclude-module PySide6.Qt3DInput --exclude-module PySide6.Qt3DLogic --exclude-module PySide6.QtSensors --collect-submodules music_library --add-data "web_desktop/music_library.html;web_desktop" --add-data "web_desktop/music_library_live.js;web_desktop" --add-data "web_desktop/assets;web_desktop/assets" web_desktop/qt_desktop.py
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name AudioStudioMusicLibrary --paths . --paths web_desktop --collect-submodules music_library --add-data "web_desktop/music_library.html;web_desktop" --add-data "web_desktop/music_library_live.js;web_desktop" --add-data "web_desktop/assets;web_desktop/assets" web_desktop/qt_desktop.py
           if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
           New-Item -ItemType File -Path dist/AudioStudioMusicLibrary/portable.flag -Force | Out-Null
       - name: Run packaged library smoke test
