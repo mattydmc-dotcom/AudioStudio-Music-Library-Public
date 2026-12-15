@@ -31,9 +31,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
           New-Item -ItemType File -Path dist/AudioStudioMusicLibrary/portable.flag -Force | Out-Null
       - name: Acquire and test LGPL shared FFmpeg engines (CI only)
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $release = Invoke-RestMethod 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest'
+          $release = Invoke-RestMethod 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest' -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' } -MaximumRetryCount 3 -RetryIntervalSec 5
           $asset = @($release.assets | Where-Object { $_.name -eq 'ffmpeg-master-latest-win64-lgpl-shared.zip' })
           if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[a-fA-F0-9]{64}$' ) { throw 'Missing verified upstream digest' }
           $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-lgpl.zip'
