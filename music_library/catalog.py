@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 VERSION = 9
+_WINDOWS = os.name == "nt"
 
 def _path_key(path):
     """Match ordinary Windows path spellings; keep the original path for display."""
@@ -28,21 +29,38 @@ def _file_signature(info):
 
 def _sha256_file(path):
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
+        # Windows stat(path) and fstat(handle) can describe the same file with
+        # different device/inode/timestamp representations. Never compare the
+        # two representations as though they were interchangeable.
+        path_info = path.stat()
+        if not stat.S_ISREG(path_info.st_mode):
             raise ValueError("La destinazione non è un file regolare")
+        path_signature = _file_signature(path_info)
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("La destinazione non è un file regolare")
+            handle_signature = _file_signature(before)
+            _assert_file_signature(path, path_signature)
+            if before.st_size != path_info.st_size or (not _WINDOWS and handle_signature != path_signature):
+                raise ValueError("Il file è cambiato durante il controllo SHA-256")
             digest = hashlib.sha256()
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
-            if _file_signature(before) != _file_signature(os.fstat(stream.fileno())):
+            if handle_signature != _file_signature(os.fstat(stream.fileno())):
                 raise ValueError("Il file è cambiato durante il controllo SHA-256")
-        _assert_file_signature(path, _file_signature(before))
+            if _WINDOWS:
+                # Compare two handle-based snapshots to verify path identity
+                # without mixing the Windows stat and fstat representations.
+                with path.open("rb") as current:
+                    if handle_signature != _file_signature(os.fstat(current.fileno())):
+                        raise ValueError("Il file è cambiato durante il controllo SHA-256")
+            _assert_file_signature(path, path_signature)
+        _assert_file_signature(path, path_signature)
     except OSError as exc:
         raise ValueError("Impossibile leggere il file di destinazione") from exc
-    return digest.hexdigest(), _file_signature(before)
+    # The importer caches path.stat signatures, not handle-based signatures.
+    return digest.hexdigest(), path_signature
 
 
 def _assert_file_signature(path, signature):

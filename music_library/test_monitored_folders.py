@@ -10,7 +10,7 @@ class MonitoredFolderTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve(strict=True)
         self.root = self.base / "music"
         self.root.mkdir()
         self.catalog = Catalog(self.base / "catalog.sqlite")

@@ -79,6 +79,24 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(tuple(c.execute("SELECT rating,favorite,notes FROM user_metadata WHERE track_id=?", (identifier,)).fetchone()), (4,1,"Keep"))
             self.assertEqual(tuple(c.execute("SELECT position,track_id FROM playlist_items").fetchone()), (3,identifier))
 
+    def test_windows_path_and_handle_signatures_can_differ(self):
+        from types import SimpleNamespace
+        target = Path(self.tmp.name) / "descriptor.wav"
+        payload = b"unchanged audio"
+        target.write_bytes(payload)
+        real_fstat = os.fstat
+        def alternate_fstat(fd):
+            info = real_fstat(fd)
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_dev=0, st_ino=0,
+                st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns,
+            )
+        with patch.object(catalog_module, "_WINDOWS", True), patch.object(catalog_module.os, "fstat", side_effect=alternate_fstat):
+            digest, signature = catalog_module._sha256_file(target)
+        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(signature, catalog_module._file_signature(target.stat()))
+
     def test_destination_changes_after_hash(self):
         target = Path(self.tmp.name) / "target.wav"
         payload = b"original audio"
