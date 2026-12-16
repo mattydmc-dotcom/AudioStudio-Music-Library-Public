@@ -17,3 +17,7 @@ portable.flag
 *.zip
 *.exe
 *.log
+
+# Local-only portable builder output
+/.portable-build/
+/AudioStudioMusicLibrary/
