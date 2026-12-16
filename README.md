@@ -23,6 +23,18 @@ I token Discogs sono inseriti dall'utente a runtime, non inclusi nel sorgente. I
 Il lettore TinyTag 2.1.2 (MIT) gestisce i tag e le copertine senza scrivere negli audio. I file AAC ADTS grezzi vengono letti mediante controllo dei frame, anche senza FFprobe; durata e frequenza sono quelle dichiarate dai frame (non una decodifica AAC completa). I campi assenti restano non valorizzati.
 
 ## Stato della distribuzione
-La CI pubblica verifica il sorgente e compila una preview di prova su Windows. Non pubblica ancora un binario scaricabile: l'inventario licenze e il pacchetto FFmpeg/FFprobe devono essere completati prima della distribuzione. La CI genera un inventario testuale dei pacchetti, degli avvisi disponibili e degli hash dei file congelati. Non costituisce autorizzazione alla distribuzione e non contiene il binario. Il repository non contiene materiale audio né copertine di terzi. Jost è fornito con la licenza OFL in `web_desktop/assets/OFL-Jost.txt`.
+La CI pubblica verifica il sorgente, compila una preview Windows x64, prepara uno ZIP portable sul runner e ne verifica l'avvio dopo l'estrazione, oltre a FFmpeg e FFprobe. **Lo ZIP eseguibile non viene caricato come artifact pubblico.**
+
+L'artifact `music-library-distribution-audit`, disponibile nella sezione Actions del workflow, contiene esclusivamente evidenze testuali:
+
+- `portable-candidate.json`: esito dei test di estrazione, avvio e motori audio; dimensione e hash dello ZIP temporaneo.
+- `runtime-manifest.json`: inventario e hash dei file congelati.
+- `native-components.json`: versioni PE, import diretti e ritardati e classificazione indicativa.
+- `native-provenance.json`: confronto con i binari installati nell'ambiente CI, corrispondenze esatte e componenti ancora da attribuire.
+- `packages.json`, `notices/`, `licenses/`, `ffmpeg/`, `SOURCE-REFERENCES.md`: versioni, avvisi, testi e riferimenti per la revisione.
+
+La build è tecnicamente collaudabile, ma la revisione della distribuzione resta aperta (`NOT CLEARED`). Una corrispondenza SHA-256 non dimostra da sola la disponibilità del sorgente corrispondente né la completezza degli avvisi. Sono ancora da verificare i componenti non attribuiti, i due insiemi FFmpeg distinti, Qt WebEngine/Chromium e le relative evidenze di distribuzione. Non sono pubblicate release binarie.
+
+Il repository non contiene materiale audio né copertine di terzi. Jost è fornito con la licenza OFL in `web_desktop/assets/OFL-Jost.txt`.
 
 Il codice originale resta soggetto ai diritti del titolare; non è stata scelta una licenza di riutilizzo. Le dipendenze mantengono le proprie licenze.
