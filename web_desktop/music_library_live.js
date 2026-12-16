@@ -71,6 +71,7 @@ function startMusicLibrary() {
         const request = ++generation;
         const query = el("search").value;
         const activeFilters = {...filters,...sectionFilters};
+        document.querySelectorAll("[data-rating-playlist]").forEach(b=>b.classList.toggle("active",sectionFilters.rating!==undefined&&Number(b.dataset.ratingPlaylist)===sectionFilters.rating));
         try {
             if (sidebarSection) {
                 const section = sidebarSection;
@@ -517,6 +518,7 @@ function startMusicLibrary() {
     function discogsSettings(){
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;max-width:90vw";
+        dialog.dataset.libraryDialog="discogs";
         const title=document.createElement("h3");title.textContent="Impostazioni Discogs";
         const token=document.createElement("input");token.type="password";token.placeholder="Personal Access Token";token.autocomplete="off";token.setAttribute("aria-label","Token Discogs");
         const remember=document.createElement("input");remember.type="checkbox";
@@ -535,8 +537,71 @@ function startMusicLibrary() {
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();update().catch(e=>status.textContent=e.message);
     }
-    const settings=document.querySelector("header > span:last-child");
-    if(settings){settings.setAttribute("role","button");settings.tabIndex=0;settings.title="Impostazioni Discogs";settings.onclick=discogsSettings;settings.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();discogsSettings();}};}
+    // The static design groups three SVGs inside a span and appends fake window controls.
+    // Bind individual semantic buttons after the real bridge starts.
+    function openHeaderFilters(){
+        const dialog=document.createElement("dialog");dialog.dataset.libraryDialog="filters";
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px;max-width:90vw";
+        const title=document.createElement("h3");title.textContent="Filtri avanzati";
+        const row=document.createElement("p"), label=document.createElement("label");
+        label.textContent="Valutazione ";
+        const rating=document.createElement("select");
+        for(const [value,name] of [["","Tutte"],["5","5 stelle"],["4","4 stelle"],["3","3 stelle"],["2","2 stelle"],["1","1 stella"],["0","Non valutati"]]){
+            const option=document.createElement("option");option.value=value;option.textContent=name;rating.append(option);
+        }
+        const activeRating=sectionFilters.rating??filters.rating;
+        rating.value=activeRating===undefined?"":String(activeRating);
+        label.append(rating);row.append(label);
+        const action=(name,fn)=>{const b=document.createElement("button");b.textContent=name;b.onclick=()=>{dialog.close();fn();};return b;};
+        const apply=action("Applica",()=>{
+            if(rating.value==="")delete filters.rating;else filters.rating=Number(rating.value);
+            delete sectionFilters.rating;
+            selects[6].selectedIndex=rating.value===""?0:Number(rating.value)+1;
+            offset=0;refresh();
+        });
+        const clear=action("Azzera filtri",()=>{
+            filters={};sectionFilters={};sidebarSection=null;offset=0;
+            el("search").value="";for(const select of selects)select.selectedIndex=0;
+            selects[2].options[0].textContent="BPM";navButtons.forEach((b,i)=>b.classList.toggle("active",i===0));
+            refresh();
+        });
+        dialog.append(title,row,apply,action("Intervallo BPM",openBpmFilter),clear,action("Chiudi",()=>{}));
+        dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+        document.body.append(dialog);dialog.showModal();
+    }
+    const headerTools=document.querySelector("header > .header-tools");
+    if(headerTools){
+        const icons=[...headerTools.querySelectorAll("svg")];
+        headerTools.replaceChildren();
+        const actions=[
+            ["filters","Filtri avanzati",openHeaderFilters],
+            ["storage","Cartelle monitorate",()=>monitorButton.click()],
+            ["settings","Impostazioni Discogs",discogsSettings]
+        ];
+        actions.forEach(([key,label,fn],i)=>{
+            const button=document.createElement("button");button.type="button";button.dataset.libraryTool=key;
+            button.title=label;button.setAttribute("aria-label",label);button.onclick=fn;
+            if(icons[i])button.append(icons[i]);else button.textContent=label;
+            headerTools.append(button);
+        });
+    }
+    document.querySelector("header > .window-controls")?.remove();
+    const nativeStyle=document.createElement("style");
+    nativeStyle.textContent=`
+        .header-tools button{border:0;background:transparent;padding:4px;display:grid;place-items:center;color:#b8c9ca;border-radius:5px}
+        .header-tools button:hover,.header-tools button:focus-visible{background:#20383e;color:#d4aa70;outline:1px solid #d4aa70}
+        .header-tools button svg{width:20px;height:20px;pointer-events:none}
+        ::-webkit-scrollbar{width:9px;height:9px}
+        ::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:#14282d}
+        ::-webkit-scrollbar-thumb{background:#456067;border:2px solid #14282d;border-radius:8px}
+        ::-webkit-scrollbar-thumb:hover{background:#d4aa70}
+        .toolbar{flex-wrap:wrap;align-items:center}
+        .toolbar select{flex:0 0 auto;max-width:220px}
+        #lists details{margin:4px 0}
+        #lists summary{cursor:pointer;padding:7px 12px;color:#d4aa70}
+        #lists details button{width:100%;padding-left:22px;gap:6px;justify-content:flex-start}
+    `;
+    document.head.append(nativeStyle);
     let searchTimer;
     el("search").oninput=()=>{offset=0;++generation;clearTimeout(searchTimer);searchTimer=setTimeout(refresh,180);};
     const keys=[null,"title","artist","album","label","genre","bpm","key",null,"rating","year"];
@@ -573,8 +638,10 @@ function startMusicLibrary() {
     refreshFilterOptions();
     for(const [index,field,values] of [[3,"key",Array.from({length:24},(_,i)=>String(Math.floor(i/2)+1)+(i%2?"B":"A"))],[6,"rating",[0,1,2,3,4,5]]]){
         for(const value of values){const o=document.createElement("option");o.value=String(value);o.textContent=String(value);selects[index].append(o);}
-        selects[index].onchange=()=>{if(selects[index].selectedIndex)filters[field]=field==="rating"?Number(selects[index].value):selects[index].value;else delete filters[field];offset=0;refresh();};
+        selects[index].onchange=()=>{delete sectionFilters[field];if(selects[index].selectedIndex)filters[field]=field==="rating"?Number(selects[index].value):selects[index].value;else delete filters[field];offset=0;refresh();};
     }
+    selects[7].onmousedown=e=>{e.preventDefault();openHeaderFilters();};
+    selects[7].onkeydown=e=>{if(["Enter"," ","ArrowDown"].includes(e.key)){e.preventDefault();openHeaderFilters();}};
     const bpmFilter=selects[2];
     bpmFilter.onmousedown=e=>{e.preventDefault();openBpmFilter();};
     bpmFilter.onkeydown=e=>{if(["Enter"," ","ArrowDown"].includes(e.key)){e.preventDefault();openBpmFilter();}};
@@ -636,6 +703,23 @@ function startMusicLibrary() {
             sort=tag+"_assigned";descending=true;setMode("hybrid");refresh();
         };
     }
+    const ratingSection=document.createElement("details");
+    ratingSection.id="rating-playlists";
+    const ratingTitle=document.createElement("summary");ratingTitle.textContent="Valutazioni";
+    ratingSection.append(ratingTitle);
+    for(const rating of [5,4,3,2,1,0]){
+        const button=document.createElement("button");button.dataset.ratingPlaylist=String(rating);
+        button.textContent="★".repeat(rating)+"☆".repeat(5-rating)+"  "+(rating===0?"Non valutati":rating===1?"1 stella":rating+" stelle");
+        button.onclick=()=>{
+            filters={};sectionFilters={rating};sidebarSection=null;offset=0;sort="artist";descending=false;
+            el("search").value="";for(const select of selects)select.selectedIndex=0;
+            selects[2].options[0].textContent="BPM";
+            ratingSection.querySelectorAll("button").forEach(b=>b.classList.toggle("active",b===button));
+            navButtons.forEach(b=>b.classList.remove("active"));setMode("hybrid");refresh();
+        };
+        ratingSection.append(button);
+    }
+    el("lists").append(ratingSection);
     // Manual playlist management uses the existing sidebar and temporary dialogs.
     const createPlaylist=document.createElement("button");
     createPlaylist.textContent="+ Nuova playlist";
@@ -874,6 +958,7 @@ function startMusicLibrary() {
         try{
             const dialog=document.createElement("dialog");
             dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:20px;max-width:75vw;max-height:80vh;overflow:auto";
+            dialog.dataset.libraryDialog="storage";
             const heading=document.createElement("h3");heading.textContent="Cartelle monitorate";
             const explanation=document.createElement("p");explanation.textContent="Aggiornamento automatico ogni 60 secondi. Rimuovere una cartella dal monitoraggio non elimina i brani.";
             const list=document.createElement("div");
