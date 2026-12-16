@@ -59,6 +59,67 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'FFprobe audio test failed' }
           $asset[0] | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $engine 'upstream-asset.json')
           $config | Set-Content (Join-Path $engine 'buildconf.txt')
+      - name: Exclude unused Qt GPL-only modules and check native imports
+        shell: pwsh
+        run: |
+          @'
+          import json
+          from pathlib import Path
+          import sys
+          import pefile
+          
+          root = Path(sys.argv[1]).resolve()
+          qt = root / "_internal" / "PySide6"
+          if not (qt / "Qt6WebEngineCore.dll").is_file():
+              raise SystemExit("Unexpected Qt layout")
+          # Qt 6.8 GPL-only modules listed in the official licensing documentation.
+          modules = ("charts","coap","datavisualization","graphs","grpc","httpserver",
+                     "lottieanimation","mqtt","networkauth","qmlcompiler","quick3d",
+                     "quicktimeline","virtualkeyboard","waylandcompositor")
+          qml_dirs = ("qtcharts","qtdatavisualization","qtgraphs","qtquick3d",
+                      "qtquick/timeline","qtquick/virtualkeyboard")
+          plugins = ("qtvirtualkeyboardplugin.dll","qmldbg_quick3dprofiler.dll")
+          def excluded(p):
+              rel = p.relative_to(qt).as_posix().lower()
+              name = p.name.lower()
+              if rel.startswith("qml/") and any(rel.startswith("qml/" + d + "/") for d in qml_dirs):
+                  return True
+              if "/" not in rel and any(name.startswith(prefix + m) for prefix in ("qt6","qt") for m in modules):
+                  return True
+              if rel.startswith("plugins/") and (name in plugins or any(m in name for m in ("virtualkeyboard","quick3dprofiler"))):
+                  return True
+              if rel.startswith("translations/") and any(name.startswith("qt" + m + "_") for m in modules):
+                  return True
+              return False
+          
+          files = [p for p in qt.rglob("*") if p.is_file()]
+          removed = {p for p in files if excluded(p)}
+          if not removed:
+              raise SystemExit("Expected GPL-only candidates not found")
+          removed_names = {p.name.lower() for p in removed if p.suffix.lower() in (".dll",".pyd",".exe")}
+          # Fail before deleting anything if a retained binary imports a removed module.
+          for p in root.rglob("*"):
+              if p in removed or not p.is_file() or p.suffix.lower() not in (".dll",".pyd",".exe"):
+                  continue
+              pe = pefile.PE(str(p), fast_load=True)
+              try:
+                  pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"], pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
+                  deps = {entry.dll.decode("ascii").lower() for attr in ("DIRECTORY_ENTRY_IMPORT","DIRECTORY_ENTRY_DELAY_IMPORT") for entry in getattr(pe,attr,[])}
+                  if deps & removed_names:
+                      raise SystemExit(f"Retained binary {p.relative_to(root)} requires {sorted(deps & removed_names)}")
+              finally:
+                  pe.close()
+          records = [{"path":p.relative_to(root).as_posix(),"bytes":p.stat().st_size} for p in sorted(removed)]
+          for p in removed:
+              p.unlink()
+          for p in sorted(qt.rglob("*"),key=lambda x:len(x.parts),reverse=True):
+              if p.is_dir() and not any(p.iterdir()):
+                  p.rmdir()
+          Path(sys.argv[2]).write_text(json.dumps(records,indent=2),encoding="utf-8")
+          print(f"Excluded {len(records)} candidate GPL-only files; native import check passed.")
+          '@ | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'prune_qt.py')
+          python (Join-Path $env:RUNNER_TEMP 'prune_qt.py') dist/AudioStudioMusicLibrary (Join-Path $env:RUNNER_TEMP 'qt-exclusions.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Qt exclusion check failed' }
       - name: Run packaged library smoke test
         shell: pwsh
         run: |
@@ -92,6 +153,55 @@ jobs:
           & 'dist/AudioStudioMusicLibrary/Engine/ffmpeg.exe' -version | Set-Content (Join-Path $target 'version.txt')
           & 'dist/AudioStudioMusicLibrary/Engine/ffmpeg.exe' -L | Set-Content (Join-Path $target 'license.txt')
           if ($LASTEXITCODE -ne 0) { throw 'Engine license report failed' }
+      - name: Collect source references and license texts for review
+        shell: pwsh
+        run: |
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'qt-exclusions.json') distribution-audit/
+          $target = 'distribution-audit/licenses'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          foreach ($name in @('gpl-3.0','lgpl-3.0')) {
+            $file = Join-Path $target "$name.txt"
+            Invoke-WebRequest "https://www.gnu.org/licenses/$name.txt" -OutFile $file -MaximumRetryCount 3 -RetryIntervalSec 5
+            if ((Get-Item $file).Length -lt 5000) { throw "Incomplete license: $name" }
+          }
+          Copy-Item 'web_desktop/assets/OFL-Jost.txt' $target
+          $version = Get-Content 'distribution-audit/ffmpeg/version.txt' -Raw
+          if ($version -notmatch 'g([0-9a-f]{7,40})-') { throw 'Missing FFmpeg source revision' }
+          $revision = $Matches[1]
+          @"
+          # Candidate source references (not clearance)
+          Qt 6.8.3 module archives: https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
+          PySide6 6.8.3 / Shiboken: https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.8.3-src/
+          FFmpeg revision: https://github.com/FFmpeg/FFmpeg/tree/$revision
+          FFmpeg build project: https://github.com/BtbN/FFmpeg-Builds
+          The archive, upstream asset metadata, configuration and source references do not establish complete corresponding source.
+          Exact upstream build-script revision, pinned dependency sources, Qt WebEngine/Chromium and all native notices still require review.
+          No permission is granted to redistribute this candidate until that review is complete.
+          "@ | Set-Content 'distribution-audit/SOURCE-REFERENCES.md'
+      - name: Create and verify local-only Portable candidate ZIP
+        shell: pwsh
+        run: |
+          $bundle = 'dist/AudioStudioMusicLibrary'
+          Copy-Item distribution-audit (Join-Path $bundle 'Licenses') -Recurse -Force
+          $zip = Join-Path $env:RUNNER_TEMP 'AudioStudio-Music-Library-Portable-candidate.zip'
+          python -c "import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', 'dist', 'AudioStudioMusicLibrary')" $zip
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP creation failed' }
+          $extract = Join-Path $env:RUNNER_TEMP 'portable-candidate-test'
+          python -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; z.extractall(sys.argv[2])" $zip $extract
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP verification failed' }
+          $root = Join-Path $extract 'AudioStudioMusicLibrary'
+          foreach ($file in @('AudioStudioMusicLibrary.exe','portable.flag','Engine/ffmpeg.exe','Engine/ffprobe.exe','Licenses/SOURCE-REFERENCES.md')) {
+            if (!(Test-Path (Join-Path $root $file) -PathType Leaf)) { throw "Missing $file" }
+          }
+          $marker = Join-Path $env:RUNNER_TEMP 'extracted-library-ready.txt'
+          $p = Start-Process -FilePath (Join-Path $root 'AudioStudioMusicLibrary.exe') -WorkingDirectory $root -ArgumentList @('--library-smoke-test', ('"' + $marker + '"')) -PassThru
+          if (!$p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'Extracted portable startup timed out' }
+          if ($p.ExitCode -ne 0 -or !(Test-Path $marker) -or (Get-Content $marker -Raw).Trim() -ne 'LIBRARY_READY') { throw 'Extracted portable smoke test failed' }
+          & (Join-Path $root 'Engine/ffmpeg.exe') -v error -i (Join-Path $env:RUNNER_TEMP 'engine-test.wav') -f null -
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted FFmpeg decode failed' }
+          & (Join-Path $root 'Engine/ffprobe.exe') -v error -show_format -of json (Join-Path $env:RUNNER_TEMP 'engine-test.wav')
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted FFprobe failed' }
+          [ordered]@{ filename = (Split-Path $zip -Leaf); bytes = (Get-Item $zip).Length; sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash; extracted_smoke = 'passed'; ffmpeg = 'passed'; ffprobe = 'passed'; distribution = 'NOT CLEARED' } | ConvertTo-Json | Set-Content 'distribution-audit/portable-candidate.json'
       - name: Upload text-only distribution audit
         uses: actions/upload-artifact@v4
         with:
