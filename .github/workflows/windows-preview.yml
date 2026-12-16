@@ -160,9 +160,8 @@ jobs:
           $target = 'distribution-audit/licenses'
           New-Item -ItemType Directory -Force $target | Out-Null
           foreach ($name in @('gpl-3.0','lgpl-3.0')) {
-            $file = Join-Path $target "$name.txt"
-            Invoke-WebRequest "https://www.gnu.org/licenses/$name.txt" -OutFile $file -MaximumRetryCount 3 -RetryIntervalSec 5
-            if ((Get-Item $file).Length -lt 5000) { throw "Incomplete license: $name" }
+            Copy-Item "third_party/licenses/$name.txt" $target
+            if ((Get-Item (Join-Path $target "$name.txt")).Length -lt 5000) { throw "Incomplete license: $name" }
           }
           Copy-Item 'web_desktop/assets/OFL-Jost.txt' $target
           $version = Get-Content 'distribution-audit/ffmpeg/version.txt' -Raw
