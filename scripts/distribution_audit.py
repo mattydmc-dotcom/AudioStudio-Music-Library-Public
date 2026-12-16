@@ -88,6 +88,77 @@ def native_report(bundle, manifest):
     return {"status": "NOT CLEARED", "classification": "layout hints, not verified attribution",
             "family_counts": counts, "files": records}
 
+def native_provenance(native, output, runtime_root=None):
+    """Match the frozen native files to exact bytes in the build environment.
+
+    File matches identify the immediate provider, not the upstream source or license.
+    No machine-specific absolute paths are exported.
+    """
+    import sys
+
+    runtime_root = Path(runtime_root or sys.base_prefix)
+    wanted = {(item["bytes"], item["sha256"]) for item in native["files"]}
+    sizes = {size for size, digest in wanted}
+    sources = {}
+    seen = set()
+
+    def register(path, provider, version, relative):
+        if path.suffix.lower() not in (".dll", ".exe", ".pyd") or not path.is_file():
+            return
+        identity = (provider, relative)
+        if identity in seen:
+            return
+        seen.add(identity)
+        size = path.stat().st_size
+        if size not in sizes:
+            return
+        key = (size, sha256(path))
+        if key in wanted:
+            sources.setdefault(key, []).append({"provider": provider, "version": version,
+                                                "relative_path": relative})
+
+    for name in (*RUNTIME, *BUILD):
+        dist = md.distribution(name)
+        for entry in dist.files or []:
+            # Package metadata paths are relative to the installed distribution.
+            register(Path(dist.locate_file(entry)), name, dist.version, entry.as_posix())
+
+    python_version = sys.version.split()[0]
+    for folder in (runtime_root, runtime_root / "DLLs"):
+        if folder.is_dir():
+            for path in folder.glob("*"):
+                register(path, "CPython installation", python_version,
+                         path.relative_to(runtime_root).as_posix())
+
+    notices = []
+    for path in (runtime_root / "LICENSE.txt", runtime_root / "LICENSE",
+                 runtime_root / "LICENSE.rst"):
+        if path.is_file():
+            dest = output / "notices" / "CPython" / path.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+            notices.append({"path": dest.relative_to(output).as_posix(), "sha256": sha256(dest)})
+
+    records = []
+    for item in native["files"]:
+        matches = sources.get((item["bytes"], item["sha256"]), [])
+        if matches:
+            status = "exact-installed-file-match"
+        elif item["family_hint"] == "external-ffmpeg":
+            status = "external-engine-asset-recorded-separately"
+        elif item["family_hint"] == "application":
+            status = "generated-application"
+        else:
+            status = "unmatched-needs-review"
+        records.append({"path": item["path"], "sha256": item["sha256"],
+                        "family_hint": item["family_hint"], "status": status, "matches": matches})
+    counts = {}
+    for item in records:
+        status = item["status"]
+        counts[status] = counts.get(status, 0) + 1
+    return {"status": "NOT CLEARED", "python_version": python_version,
+            "python_notices": notices, "counts": counts, "files": records}
+
 def package_report(name, kind, output):
     dist = md.distribution(name)
     meta = dist.metadata
@@ -136,6 +207,8 @@ def main():
     (output / "runtime-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     native = native_report(bundle, manifest)
     (output / "native-components.json").write_text(json.dumps(native, indent=2), encoding="utf-8")
+    provenance = native_provenance(native, output)
+    (output / "native-provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
     (output / "REVIEW.md").write_text(
         "# Distribution review: NOT CLEARED\n\n"
         "This is an inventory of wheel metadata, available notices and frozen files. "
@@ -149,6 +222,9 @@ def main():
         "- Inspect native-components.json for hashed PE files, version resources and direct/delay imports. "
         "The family hints do not prove source or license attribution. Qt Multimedia FFmpeg and "
         "the separate Engine FFmpeg must be reviewed independently.\n"
+        "- Inspect native-provenance.json for byte-identical build-environment providers; unmatched binaries "
+        "remain open review items. CPython notices, when present, are copied without modification. "
+        "A provider match is not proof of complete corresponding source.\n"
         "- No new license is granted for AudioStudio original code.\n\n"
         "References: https://pypi.org/project/tinytag/2.1.2/\n"
         "https://doc.qt.io/qt-6.8/licensing.html\n"
