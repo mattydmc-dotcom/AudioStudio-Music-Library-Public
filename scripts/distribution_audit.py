@@ -21,6 +21,73 @@ def inventory(root):
              "sha256": sha256(p)}
             for p in sorted(root.rglob("*")) if p.is_file()]
 
+def native_family(path):
+    """Classify by bundle layout, not by a verified software bill of materials."""
+    path = path.lower()
+    name = path.rsplit("/", 1)[-1]
+    if path == "audiostudiomusiclibrary.exe":
+        return "application"
+    if name.startswith(("api-ms-win-", "ucrtbase", "vcruntime", "msvcp")):
+        return "windows-runtime"
+    if path.startswith("engine/"):
+        return "external-ffmpeg"
+    if path.startswith("_internal/pyside6/"):
+        if name.startswith(("avcodec-", "avformat-", "avutil-", "swscale-", "swresample-", "avfilter-", "avdevice-")):
+            return "qt-multimedia-ffmpeg"
+        return "qt-pyside"
+    if path.startswith("_internal/shiboken6/"):
+        return "shiboken"
+    if path.startswith(("_internal/numpy/", "_internal/numpy.libs/")):
+        return "numpy"
+    if path.startswith(("_internal/pil/", "_internal/pillow.libs/")):
+        return "pillow"
+    if name.startswith(("libcrypto", "libssl")):
+        return "openssl-candidate"
+    if name.startswith("libffi"):
+        return "libffi-candidate"
+    if name.startswith("sqlite"):
+        return "sqlite-candidate"
+    if name.startswith("python") or name.endswith(".pyd"):
+        return "python-runtime-candidate"
+    return "unclassified"
+
+def native_report(bundle, manifest):
+    """Record actual PE imports (including delay imports) and version resource, if present."""
+    import pefile
+
+    records = []
+    for item in manifest:
+        path = item["path"]
+        if Path(path).suffix.lower() not in (".dll", ".exe", ".pyd"):
+            continue
+        pe = pefile.PE(str(bundle / path), fast_load=True)
+        try:
+            pe.parse_data_directories(directories=[
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"],
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
+            ])
+            def imports(attr):
+                return sorted({e.dll.decode("ascii", errors="replace").lower()
+                               for e in getattr(pe, attr, [])})
+            version = None
+            fixed = getattr(pe, "VS_FIXEDFILEINFO", [])
+            if fixed:
+                ms, ls = fixed[0].FileVersionMS, fixed[0].FileVersionLS
+                version = ".".join(str(v) for v in (ms >> 16, ms & 65535, ls >> 16, ls & 65535))
+            records.append({**item, "family_hint": native_family(path),
+                            "file_version": version, "imports": imports("DIRECTORY_ENTRY_IMPORT"),
+                            "delay_imports": imports("DIRECTORY_ENTRY_DELAY_IMPORT")})
+        finally:
+            pe.close()
+
+    counts = {}
+    for item in records:
+        family = item["family_hint"]
+        counts[family] = counts.get(family, 0) + 1
+    return {"status": "NOT CLEARED", "classification": "layout hints, not verified attribution",
+            "family_counts": counts, "files": records}
+
 def package_report(name, kind, output):
     dist = md.distribution(name)
     meta = dist.metadata
@@ -65,7 +132,10 @@ def main():
     records = [package_report(n, k, output) for k, names in
                (("runtime candidate", RUNTIME), ("build tool", BUILD)) for n in names]
     (output / "packages.json").write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
-    (output / "runtime-manifest.json").write_text(json.dumps(inventory(bundle), indent=2), encoding="utf-8")
+    manifest = inventory(bundle)
+    (output / "runtime-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    native = native_report(bundle, manifest)
+    (output / "native-components.json").write_text(json.dumps(native, indent=2), encoding="utf-8")
     (output / "REVIEW.md").write_text(
         "# Distribution review: NOT CLEARED\n\n"
         "This is an inventory of wheel metadata, available notices and frozen files. "
@@ -76,12 +146,15 @@ def main():
         "- External FFmpeg/FFprobe: bundled in Engine when present; review the exact asset, "
         "configuration, corresponding source and build scripts before redistribution.\n"
         "- Review NumPy, Pillow and bundled native libraries, Python and Jost notices.\n"
+        "- Inspect native-components.json for hashed PE files, version resources and direct/delay imports. "
+        "The family hints do not prove source or license attribution. Qt Multimedia FFmpeg and "
+        "the separate Engine FFmpeg must be reviewed independently.\n"
         "- No new license is granted for AudioStudio original code.\n\n"
         "References: https://pypi.org/project/tinytag/2.1.2/\n"
         "https://doc.qt.io/qt-6.8/licensing.html\n"
         "https://ffmpeg.org/legal.html\n",
         encoding="utf-8")
-    print(f"Text-only audit generated: {len(records)} distributions")
+    print(f"Text-only audit generated: {len(records)} distributions, {len(native['files'])} native binaries")
 
 if __name__ == "__main__":
     main()
