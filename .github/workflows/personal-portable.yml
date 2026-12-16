@@ -1,0 +1,42 @@
+name: Music Library personal portable builder
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Prepara-Portable.cmd'
+      - 'scripts/prepare_portable.py'
+      - 'scripts/prune_portable_qt.py'
+      - '.github/workflows/personal-portable.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: personal-portable-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify-source-kit:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the exact personal Windows preparer
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: call Prepara-Portable.cmd
+      - name: Verify output and package source-only kit
+        shell: pwsh
+        run: |
+          $zip = 'AudioStudio-Music-Library-Portable.zip'
+          if (!(Test-Path $zip -PathType Leaf)) { throw 'Generated portable ZIP missing' }
+          if (!(Test-Path 'AudioStudioMusicLibrary/AudioStudioMusicLibrary.exe' -PathType Leaf)) { throw 'Generated application missing' }
+          Get-FileHash $zip -Algorithm SHA256
+          git archive --format=zip --output=AudioStudio-Music-Library-Source-Kit.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive creation failed' }
+      - name: Upload source kit only
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioStudio-Music-Library-Source-Kit
+          path: AudioStudio-Music-Library-Source-Kit.zip
+          if-no-files-found: error
+          retention-days: 30
