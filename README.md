@@ -7,6 +7,14 @@ Anteprima indipendente del catalogo musicale desktop AudioStudio per Windows. Il
 - Revelation e Timeless includono tutti i brani contrassegnati, indipendentemente da BPM e valutazione.
 - L'interfaccia è in italiano e mantiene il design Petrol & Amber.
 
+## Preparazione portable personale (Windows 10/11 x64)
+
+Scaricare il sorgente ZIP, estrarlo in una cartella scrivibile e avviare `Prepara-Portable.cmd`. La prima preparazione richiede Internet per scaricare Python da NuGet, i pacchetti da PyPI e il motore FFmpeg dal progetto upstream. Non richiede installazione di sistema o privilegi amministrativi. Non aggira criteri aziendali di esecuzione o di rete: se il PC li blocca, interrompere la preparazione.
+
+Il preparatore crea localmente `AudioStudioMusicLibrary/AudioStudioMusicLibrary.exe` e `AudioStudio-Music-Library-Portable.zip`, dopo i test di catalogo, avvio, estrazione e motori audio. L'applicazione è utilizzabile offline dopo la preparazione (i servizi di metadati online richiedono connessione). La cartella `.portable-build` contiene soltanto l'ambiente temporaneo di compilazione e può essere rimossa dopo il successo. Per preservare i dati, il preparatore non sovrascrive una cartella portable esistente.
+
+Il workflow `Music Library personal portable builder` verifica questa procedura e carica esclusivamente un archivio sorgente con il preparatore. Non carica lo ZIP eseguibile generato sul runner; la revisione delle condizioni per la redistribuzione binaria resta aperta.
+
 ## Sviluppo e verifica
 Python 3.12 a 64 bit. Installare le dipendenze in un ambiente di sviluppo isolato:
 ```powershell
