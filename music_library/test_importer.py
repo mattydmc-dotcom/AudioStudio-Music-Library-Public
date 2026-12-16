@@ -6,6 +6,9 @@ from unittest.mock import patch
 from .catalog import Catalog
 from .importer import import_folder
 from .monitor import reconcile_folder
+from .monitored_folders import MonitoredFolders
+from . import playlists, tags
+from PIL import Image
 
 class ImportTests(unittest.TestCase):
     def test_import_rescan_update_missing(self):
@@ -44,6 +47,50 @@ class ImportTests(unittest.TestCase):
             root.rmdir()
             with self.assertRaises((ValueError,OSError)):
                 reconcile_folder(catalog,root)
+
+    def test_explicit_rescan_fills_only_missing_art_without_touching_curation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "release"
+            root.mkdir()
+            audio = root / "Track.wav"
+            with wave.open(str(audio), "wb") as w:
+                w.setparams((1,2,8000,0,"NONE","not compressed"))
+                w.writeframes(b"\0\0" * 8000)
+            original = audio.read_bytes()
+            catalog = Catalog(base / "catalog.sqlite")
+            monitor = MonitoredFolders(catalog, base / "covers")
+            self.addCleanup(monitor.close)
+            self.assertEqual(monitor.import_path(root)["added"], 1)
+            track = catalog.page()[0]["id"]
+            selection = playlists.create(catalog, "Set")
+            playlists.add(catalog, selection, [track, track])
+            tags.set_tag(catalog, [track], "revelation", True)
+            with catalog.connect() as c:
+                c.execute("UPDATE user_metadata SET rating=4 WHERE track_id=?", (track,))
+            Image.new("RGB", (800, 600), "blue").save(root / "00-Test_Artist-Test_EP-Promo-2026-WEB.JPG")
+            second = root / "00-Other_Artist-Other_EP-Promo-2026-WEB.jpg"
+            Image.new("RGB", (800, 600), "orange").save(second)
+            self.assertEqual(monitor.import_path(root)["covers_refreshed"], 0)
+            second.unlink()
+            with patch("music_library.importer._sha256_file", side_effect=AssertionError("unexpected hashing")):
+                report = monitor.import_path(root)
+            self.assertEqual((report["added"], report["updated"], report["unchanged"], report["covers_refreshed"]),
+                             (0, 0, 1, 1), report)
+            with catalog.connect() as c:
+                cover = c.execute("SELECT cover FROM imported_details WHERE track_id=?", (track,)).fetchone()[0]
+                self.assertEqual(c.execute("SELECT rating FROM user_metadata WHERE track_id=?", (track,)).fetchone()[0], 4)
+                self.assertEqual([tuple(r) for r in c.execute("SELECT position,track_id FROM playlist_items ORDER BY position")],
+                                 [(0, track), (1, track)])
+            with Image.open(base / "covers" / cover) as image:
+                self.assertEqual(image.size, (512, 384))
+            self.assertEqual([x["tag"] for x in tags.get_tags(catalog, track)], ["revelation"])
+            Image.new("RGB", (10, 10), "green").save(root / "cover.jpg")
+            self.assertEqual(import_folder(catalog, root, base / "covers", force=True)["covers_refreshed"], 0)
+            with catalog.connect() as c:
+                self.assertEqual(c.execute("SELECT cover FROM imported_details WHERE track_id=?", (track,)).fetchone()[0], cover)
+            self.assertEqual(audio.read_bytes(), original)
+            monitor.close()
 
     def test_explicit_file_does_not_import_siblings(self):
         with tempfile.TemporaryDirectory() as tmp:

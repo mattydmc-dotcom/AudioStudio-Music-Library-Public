@@ -2,6 +2,7 @@
 import hashlib
 import io
 import os
+import re
 import tempfile
 from pathlib import Path
 from tinytag import TinyTagException
@@ -10,6 +11,16 @@ from PIL import Image, ImageOps
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_PIXELS = 40_000_000
+IMAGE_EXTENSIONS = frozenset((".jpg", ".jpeg", ".png"))
+ORGANIZER_STEM = re.compile(r"00-.+-.+-promo-[0-9]{4}-web", re.IGNORECASE)
+
+def _eligible(item):
+    return (item.suffix.lower() in IMAGE_EXTENSIONS and not item.is_symlink()
+            and item.is_file() and item.stat().st_size <= MAX_BYTES)
+
+def _read_sidecar(item):
+    with item.open("rb") as stream:
+        return stream.read(MAX_BYTES + 1)
 
 def candidates(path):
     path = Path(path)
@@ -27,9 +38,11 @@ def candidates(path):
     files = sorted(path.parent.iterdir(), key=lambda p: p.name.casefold())
     for stem in ("cover", "folder", "front", "artwork"):
         for item in files:
-            if item.stem.casefold() == stem and item.suffix.lower() in (".jpg", ".jpeg", ".png") and not item.is_symlink() and item.is_file() and item.stat().st_size <= MAX_BYTES:
-                with item.open("rb") as stream:
-                    yield stream.read(MAX_BYTES + 1)
+            if item.stem.casefold() == stem and _eligible(item):
+                yield _read_sidecar(item)
+    organized = [item for item in files if ORGANIZER_STEM.fullmatch(item.stem) and _eligible(item)]
+    if len(organized) == 1:
+        yield _read_sidecar(organized[0])
 
 def cache_cover(path, cache_dir):
     cache_dir = Path(cache_dir)

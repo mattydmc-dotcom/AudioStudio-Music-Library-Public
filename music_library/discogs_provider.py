@@ -15,6 +15,9 @@ class DiscogsProvider:
         self._token = token.strip()
         self._open = opener or build_opener(NoRedirect()).open
 
+    def uses_token(self, token):
+        return self._token == token.strip()
+
     def verify(self):
         data = self._get("/oauth/identity")
         if not isinstance(data.get("username"), str) or not data["username"]:

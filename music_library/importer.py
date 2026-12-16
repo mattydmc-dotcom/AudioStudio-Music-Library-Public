@@ -7,7 +7,7 @@ from .metadata import read_metadata
 from .covers import cache_cover
 from uuid import uuid4
 
-def import_folder(catalog, root, cache_dir, force=False, cancelled=None):
+def import_folder(catalog, root, cache_dir, force=False, cancelled=None, *, refresh_missing_covers=False):
     root = Path(root)
     if root.is_symlink():
         raise ValueError("Collegamento simbolico non supportato")
@@ -20,7 +20,7 @@ def import_folder(catalog, root, cache_dir, force=False, cancelled=None):
         paths = discover(root)
     else:
         raise ValueError("Percorso non valido")
-    report = {"added": 0, "updated": 0, "unchanged": 0, "errors": [], "duplicates": [], "restored": 0}
+    report = {"added": 0, "updated": 0, "unchanged": 0, "errors": [], "duplicates": [], "restored": 0, "covers_refreshed": 0}
     with catalog.connect() as c:
         c.execute("CREATE TABLE IF NOT EXISTS scan_signatures(path_key TEXT PRIMARY KEY, digest TEXT NOT NULL, signature TEXT NOT NULL)")
     for path in paths:
@@ -30,29 +30,34 @@ def import_folder(catalog, root, cache_dir, force=False, cancelled=None):
             key = _path_key(path)
             with catalog.connect() as c:
                 existing = c.execute("SELECT track_id,digest,available FROM locations WHERE path_key=?", (key,)).fetchone()
+                missing_cover = bool((force or refresh_missing_covers) and existing and c.execute(
+                    "SELECT 1 FROM imported_details WHERE track_id=? AND NULLIF(cover,'') IS NOT NULL",
+                    (existing["track_id"],)).fetchone() is None)
                 cached = c.execute("SELECT digest,signature FROM scan_signatures WHERE path_key=?", (key,)).fetchone()
             signature = _file_signature(path.stat())
             encoded = json.dumps(signature)
-            if not force and existing and cached and tuple(cached) == (existing["digest"], encoded):
-                with catalog.connect() as c:
-                    c.execute("BEGIN IMMEDIATE")
-                    _assert_file_signature(path, signature)
-                    changed = c.execute("UPDATE locations SET available=1 WHERE path_key=? AND track_id=? AND digest=?", (key,existing["track_id"],existing["digest"])).rowcount
-                    if changed != 1:
-                        raise ValueError("Catalogo modificato durante la scansione")
-                report["unchanged"] += 1
-                report["restored"] += int(not existing["available"])
-                continue
-            digest, signature = _sha256_file(path)
-            encoded = json.dumps(signature)
+            fast = not force and existing and cached and tuple(cached) == (existing["digest"], encoded)
+            if fast:
+                digest = existing["digest"]
+            else:
+                digest, signature = _sha256_file(path)
+                encoded = json.dumps(signature)
             if existing and existing["digest"] == digest:
+                cover = cache_cover(path, cache_dir) if missing_cover else None
                 with catalog.connect() as c:
-                    _assert_file_signature(path, signature)
                     c.execute("BEGIN IMMEDIATE")
+                    _assert_file_signature(path, signature)
                     changed = c.execute("UPDATE locations SET available=1 WHERE path_key=? AND track_id=? AND digest=?", (key,existing["track_id"],digest)).rowcount
                     if changed != 1:
                         raise ValueError("Catalogo modificato durante la scansione")
-                    c.execute("INSERT OR REPLACE INTO scan_signatures VALUES(?,?,?)", (key,digest,encoded))
+                    if not fast:
+                        c.execute("INSERT OR REPLACE INTO scan_signatures VALUES(?,?,?)", (key,digest,encoded))
+                    if cover:
+                        report["covers_refreshed"] += c.execute(
+                            "INSERT INTO imported_details(track_id, cover) VALUES(?,?) "
+                            "ON CONFLICT(track_id) DO UPDATE SET cover=excluded.cover "
+                            "WHERE NULLIF(imported_details.cover,'') IS NULL",
+                            (existing["track_id"], cover.name)).rowcount
                 report["unchanged"] += 1
                 report["restored"] += int(not existing["available"])
                 continue

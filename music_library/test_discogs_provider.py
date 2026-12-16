@@ -1,6 +1,8 @@
 import io
 import json
 import unittest
+from unittest.mock import Mock, patch
+from pathlib import Path
 from urllib.error import HTTPError
 from .discogs_provider import DiscogsProvider
 from .discogs_credentials import DiscogsSession
@@ -34,6 +36,34 @@ class DiscogsTests(unittest.TestCase):
         session.clear()
         with self.assertRaises(RuntimeError):
             session.provider()
+
+    def test_verified_status_survives_restore_of_same_credentials_only(self):
+        with patch("music_library.discogs_credentials.CredentialStore") as store_type:
+            store = store_type.return_value
+            store.path = Mock(spec=Path)
+            store.load.return_value = "test"
+            session = DiscogsSession("unused")
+            self.assertFalse(session.restore()["verified"])
+            with patch.object(DiscogsProvider, "verify", return_value={"verified": True}) as verify:
+                self.assertTrue(session.verify()["verified"])
+                self.assertTrue(session.restore()["verified"])
+                self.assertTrue(session.status()["verified"])
+                self.assertEqual(verify.call_count, 1)
+                store.load.return_value = "replacement"
+                self.assertFalse(session.restore()["verified"])
+                self.assertTrue(session.verify()["verified"])
+                self.assertFalse(session.configure("third")["verified"])
+                self.assertFalse(session.clear()["verified"])
+
+    def test_failed_verify_clears_previous_connection_state(self):
+        session = DiscogsSession()
+        session.configure("test")
+        with patch.object(DiscogsProvider, "verify", return_value={"verified": True}):
+            self.assertTrue(session.verify()["verified"])
+        with patch.object(DiscogsProvider, "verify", side_effect=RuntimeError("test failure")):
+            with self.assertRaises(RuntimeError):
+                session.verify()
+        self.assertFalse(session.status()["verified"])
 
     def test_invalid_id(self):
         with self.assertRaises(ValueError):

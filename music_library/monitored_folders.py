@@ -28,7 +28,8 @@ class MonitoredFolders:
             if self._stop.is_set():
                 raise RuntimeError("Monitoraggio in chiusura")
             path = Path(path)
-            report = import_folder(self.catalog, path, self.cache_dir, cancelled=self._stop.is_set)
+            report = import_folder(self.catalog, path, self.cache_dir, cancelled=self._stop.is_set,
+                                   refresh_missing_covers=True)
             if path.is_dir() and not path.is_symlink() and not self._stop.is_set():
                 root = str(path.resolve(strict=True))
                 with self.catalog.connect() as c:

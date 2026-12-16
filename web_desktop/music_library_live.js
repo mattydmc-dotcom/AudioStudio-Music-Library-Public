@@ -525,17 +525,19 @@ function startMusicLibrary() {
         const label=document.createElement("label");label.append(remember,document.createTextNode(" Ricorda su questo PC"));
         const status=document.createElement("p");status.setAttribute("role","status");
         const controls=document.createElement("div");controls.className="actions";
-        let busy=false;
-        const action=(name,fn)=>{const b=document.createElement("button");b.textContent=name;b.onclick=async()=>{if(busy)return;busy=true;for(const x of controls.children)x.disabled=true;try{await fn();if(name!=="Verifica connessione")await update();}catch(e){status.textContent=e.message;}finally{token.value="";busy=false;for(const x of controls.children)x.disabled=false;}};controls.append(b);};
-        async function update(){const s=await api.discogs_status();status.textContent=s.configured?"Token configurato (connessione non verificata)":"Discogs non configurato";}
+        let busy=false, actionStarted=false;
+        const action=(name,fn)=>{const b=document.createElement("button");b.textContent=name;b.onclick=async()=>{if(busy)return;actionStarted=true;busy=true;for(const x of controls.children)x.disabled=true;try{if(name==="Verifica connessione")status.textContent="Verifica in corso…"; showStatus(await fn());}catch(e){status.textContent=e.message;}finally{token.value="";busy=false;for(const x of controls.children)x.disabled=false;}};controls.append(b);};
+        function showStatus(s){
+            status.textContent=s.verified?"Connessione verificata":s.configured?"Token configurato (connessione non verificata)":"Discogs non configurato";
+        }
         action("Configura",()=>api.discogs_configure(token.value,remember.checked));
-        action("Verifica connessione",async()=>{const result=await api.discogs_verify();if(result.verified)status.textContent="Connessione verificata";});
-        action("Recupera",()=>api.discogs_restore());
+        action("Verifica connessione",()=>api.discogs_verify());
+        action("Ripristina credenziali",()=>api.discogs_restore());
         action("Disconnetti",()=>api.discogs_disconnect());
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
         dialog.append(title,token,document.createElement("br"),label,status,controls,close);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
-        document.body.append(dialog);dialog.showModal();update().catch(e=>status.textContent=e.message);
+        document.body.append(dialog);dialog.showModal();api.discogs_status().then(s=>{if(!actionStarted)showStatus(s);}).catch(e=>{if(!actionStarted)status.textContent=e.message;});
     }
     // The static design groups three SVGs inside a span and appends fake window controls.
     // Bind individual semantic buttons after the real bridge starts.
@@ -910,13 +912,14 @@ function startMusicLibrary() {
         if (importing || !folders.length) return;
         importing = true;
         importButton.disabled = true;
-        const totals = {added:0, updated:0, unchanged:0, errors:0, duplicates:0};
+        const totals = {added:0, updated:0, unchanged:0, errors:0, duplicates:0, covers_refreshed:0};
         try {
             for (const folder of folders) {
                 el("count").textContent = "Importazione in corso…";
                 try {
                     const report = await api.library_import_folder(folder);
                     for (const key of ["added","updated","unchanged"]) totals[key] += report[key];
+                    totals.covers_refreshed += report.covers_refreshed || 0;
                     totals.errors += report.errors.length;
                     totals.duplicates += report.duplicates.length;
                 } catch (e) {
@@ -932,7 +935,8 @@ function startMusicLibrary() {
             await refresh();
             alert("Importazione completata: " + totals.added + " aggiunti, " +
                 totals.updated + " aggiornati, " + totals.unchanged + " invariati, " +
-                totals.errors + " errori, " + totals.duplicates + " possibili duplicati.");
+                totals.errors + " errori, " + totals.duplicates + " possibili duplicati." +
+                (totals.covers_refreshed ? " Copertine recuperate: " + totals.covers_refreshed + "." : ""));
         } finally {
             importing = false;
             importButton.disabled = false;
