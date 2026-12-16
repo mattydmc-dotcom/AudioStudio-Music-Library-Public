@@ -153,6 +153,21 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
           window.__libraryProbe = 'pending';
           (async () => {
             const api = window.pywebview.api;
+            for (const [tool,kind] of [["settings","discogs"],["filters","filters"],["storage","storage"]]) {
+                const button=document.querySelector('[data-library-tool="'+tool+'"]');
+                if(!button || button.tagName!=="BUTTON") throw Error("missing toolbar button: "+tool);
+                button.click();
+                let dialog;
+                for(let i=0;i<60;i++){
+                    dialog=document.querySelector('dialog[open][data-library-dialog="'+kind+'"]');
+                    if(dialog)break;
+                    await new Promise(resolve=>setTimeout(resolve,100));
+                }
+                if(!dialog)throw Error("toolbar dialog did not open: "+tool);
+                dialog.close();
+                await new Promise(resolve=>setTimeout(resolve,30));
+            }
+            if(document.querySelector("header > .window-controls"))throw Error("duplicate window controls");
             const result = await api.library_tracks("", {}, "artist", false, 10, 0);
             if (!Array.isArray(result.items) || !Number.isInteger(result.total)) throw Error('catalog response');
             const imported = await api.library_import_folder(FIXTURE_AUDIO);
@@ -160,6 +175,17 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
             const tracks = await api.library_tracks("MusicLibrarySmokeTrack", {}, "artist", false, 10, 0);
             if (tracks.total !== 1 || tracks.items[0].rating !== 0 || tracks.items[0].bpm !== null || !tracks.items[0].available) throw Error('imported audio missing');
             const track = tracks.items[0];
+            await api.library_update_metadata([track.id],{rating:4});
+            const ratingPlaylist=document.querySelector('[data-rating-playlist="4"]');
+            if(!ratingPlaylist)throw Error("rating playlist missing");
+            ratingPlaylist.closest("details").open=true;
+            ratingPlaylist.click();
+            for(let i=0;i<60&&!ratingPlaylist.classList.contains("active");i++)await new Promise(resolve=>setTimeout(resolve,100));
+            if(!ratingPlaylist.classList.contains("active"))throw Error("rating playlist not selected");
+            const rated=await api.library_tracks("",{rating:4},"artist",false,10,0);
+            if(!rated.items.some(item=>item.id===track.id))throw Error("rating filter missing track");
+            document.querySelector("#nav button").click();
+            await api.library_update_metadata([track.id],{rating:0});
             await api.library_set_tag([track.id], "revelation", true);
             const revelation = await api.library_tracks("", {revelation:true}, "artist", false, 10, 0);
             if (!revelation.items.some(item => item.id === track.id)) throw Error('Revelation must include unrated tracks');
