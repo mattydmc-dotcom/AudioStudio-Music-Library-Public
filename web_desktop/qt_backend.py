@@ -62,7 +62,7 @@ class DesktopBridge:
         return self._discogs_service().session.restore()
 
     def discogs_verify(self):
-        return self._discogs_service().session.provider().verify()
+        return self._discogs_service().session.verify()
 
     def discogs_status(self):
         return self._discogs_service().session.status()

@@ -449,17 +449,34 @@ function startMusicLibrary() {
         dialog.append(status,confirm,close);dialog.addEventListener("close",()=>dialog.remove(),{once:true});
         document.body.append(dialog);dialog.showModal();
     }
-    async function discogsLookup(trackId){
+    async function discogsLookup(trackId, batch=null){
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;width: min(720px,85vw);max-height:80vh;overflow:auto";
-        const heading=document.createElement("h3");heading.textContent="Ricerca metadati · Discogs";
+        const heading=document.createElement("h3");heading.textContent="Ricerca metadati · Discogs"+(batch?" · "+batch.index+"/"+batch.total:"");
+        const track=visibleTracks.find(t=>t.id===trackId);
+        const description=document.createElement("p");description.textContent=track?[track.artist,track.title].filter(Boolean).join(" — "):"";
+        let outcome={updated:0, skipped:true}, finish, committing=false;
+        const finished=new Promise(resolve=>{finish=resolve;});
+        const progress=document.createElement("progress");
+        if(batch){progress.max=batch.total;progress.value=batch.index-1;progress.setAttribute("aria-label","Avanzamento recupero metadati");}
         const status=document.createElement("p");status.setAttribute("role","status");
         const results=document.createElement("div");
-        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
-        dialog.append(heading,status,results,close);
-        dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>{if(!committing)dialog.close();};
+        dialog.append(heading,description);
+        if(batch){
+            dialog.append(progress);
+            close.textContent="Salta brano";
+            const stop=document.createElement("button");stop.textContent="Interrompi recupero";
+            stop.onclick=()=>{if(!committing){outcome.cancelled=true;dialog.close();}};
+            dialog.append(status,results,close,stop);
+            dialog.addEventListener("cancel",event=>{if(committing)event.preventDefault();else outcome.cancelled=true;});
+        }else{
+            dialog.append(status,results,close);
+            dialog.addEventListener("cancel",event=>{if(committing)event.preventDefault();});
+        }
+        dialog.addEventListener("close",()=>{dialog.remove();finish(outcome);},{once:true});
         document.body.append(dialog);dialog.showModal();
-        const button=(label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){status.textContent=e.message;}finally{b.disabled=false;}};return b;};
+        const button=(label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){status.textContent=e.message;outcome.error=true;}finally{b.disabled=false;}};return b;};
         async function search(){
             results.replaceChildren();status.textContent="Ricerca in corso…";
             const releases=await api.discogs_search(trackId);
@@ -501,19 +518,40 @@ function startMusicLibrary() {
             const names={title:"Titolo",artist:"Artista",album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"};
             for(const change of candidate.proposal.changes){
                 const line=document.createElement("p"),label=document.createElement("label"),check=document.createElement("input");
-                check.type="checkbox";fields.push([change.field,check]);
+                check.type="checkbox";check.checked=change.current===null||change.current===undefined||String(change.current).trim()==="";fields.push([change.field,check]);
                 label.append(check,document.createTextNode(" "+(names[change.field]||change.field)+": "+(change.current??"—")+" → "+change.proposed));line.append(label);results.append(line);
             }
             if(!fields.length){status.textContent="Nessuna differenza nei metadati";return;}
             results.append(button("Conferma campi selezionati",async()=>{
                 const chosen=fields.filter(([,check])=>check.checked).map(([field])=>field);
                 if(!chosen.length){status.textContent="Seleziona almeno un campo";return;}
-                await api.discogs_confirm(candidate.proposal_id,chosen);
-                if(dialog.open)dialog.close();
-                await refresh(trackId);
+                committing=true;
+                for(const b of dialog.querySelectorAll("button"))b.disabled=true;
+                try{
+                    const result=await api.discogs_confirm(candidate.proposal_id,chosen);
+                    outcome.updated=result.updated||0;outcome.skipped=false;
+                    if(dialog.open)dialog.close();
+                    if(!batch)await refresh(trackId);
+                }catch(e){outcome.error=true;throw e;}
+                finally{committing=false;for(const b of dialog.querySelectorAll("button"))b.disabled=false;}
             }));
         }
-        try{await search();}catch(e){status.textContent=e.message;}
+        try{await search();}catch(e){status.textContent=e.message;outcome.error=true;}
+        return finished;
+    }
+    async function discogsRecover(ids){
+        let updated=0, fields=0, skipped=0, errors=0, processed=0;
+        for(const [index,id] of ids.entries()){
+            const result=await discogsLookup(id,{index:index+1,total:ids.length});
+            if(result.cancelled)break;
+            processed++;
+            if(result.updated){updated++;fields+=result.updated;}
+            else if(result.error)errors++;
+            else skipped++;
+        }
+        await refreshFilterOptions();
+        await refresh();
+        alert("Recupero Discogs: "+processed+"/"+ids.length+" brani esaminati, "+updated+" aggiornati ("+fields+" campi), "+skipped+" saltati, "+errors+" errori."+(processed<ids.length?" Recupero interrotto.":""));
     }
     function discogsSettings(){
         const dialog=document.createElement("dialog");
@@ -525,15 +563,37 @@ function startMusicLibrary() {
         const label=document.createElement("label");label.append(remember,document.createTextNode(" Ricorda su questo PC"));
         const status=document.createElement("p");status.setAttribute("role","status");
         const controls=document.createElement("div");controls.className="actions";
-        let busy=false;
-        const action=(name,fn)=>{const b=document.createElement("button");b.textContent=name;b.onclick=async()=>{if(busy)return;busy=true;for(const x of controls.children)x.disabled=true;try{await fn();if(name!=="Verifica connessione")await update();}catch(e){status.textContent=e.message;}finally{token.value="";busy=false;for(const x of controls.children)x.disabled=false;}};controls.append(b);};
-        async function update(){const s=await api.discogs_status();status.textContent=s.configured?"Token configurato (connessione non verificata)":"Discogs non configurato";}
+        let busy=false,state={configured:false,verified:false,remembered:false};
+        const ids=[...selection];
+        const action=(name,fn,enabled=()=>true)=>{
+            const b=document.createElement("button");b.textContent=name;b.enabledWhen=enabled;
+            b.onclick=async()=>{
+                if(busy)return;busy=true;renderButtons();status.textContent="Operazione in corso…";
+                try{await fn();if(dialog.open)await update();}
+                catch(e){try{state=await api.discogs_status();}catch(_){}status.textContent=e.message;}
+                finally{token.value="";busy=false;renderButtons();}
+            };
+            controls.append(b);return b;
+        };
+        function renderButtons(){for(const x of controls.children)x.disabled=busy||!x.enabledWhen();}
+        async function update(){
+            state=await api.discogs_status();
+            status.textContent=state.verified?"Connessione verificata":state.configured?"Token configurato (connessione non verificata)":"Discogs non configurato";
+            renderButtons();
+        }
         action("Configura",()=>api.discogs_configure(token.value,remember.checked));
-        action("Verifica connessione",async()=>{const result=await api.discogs_verify();if(result.verified)status.textContent="Connessione verificata";});
-        action("Recupera",()=>api.discogs_restore());
-        action("Disconnetti",()=>api.discogs_disconnect());
+        action("Verifica connessione",()=>api.discogs_verify(),()=>state.configured);
+        action("Ripristina credenziali",()=>api.discogs_restore(),()=>state.remembered&&!state.configured);
+        action("Disconnetti",()=>api.discogs_disconnect(),()=>state.configured||state.remembered);
+        const recover=action("Recupera metadati ("+ids.length+")",async()=>{
+            dialog.close();
+            try{await discogsRecover(ids);}catch(e){alert("Recupero Discogs non riuscito: "+e.message);}
+        },()=>state.verified&&ids.length>0);
+        recover.title=ids.length?"Confronta le release e conferma i campi per ogni brano":"Seleziona uno o più brani nella libreria";
+        const hint=document.createElement("p");hint.textContent=ids.length?"Conferma i campi da aggiornare per ogni brano.":"Per recuperare metadati seleziona uno o più brani nella libreria, poi riapri queste impostazioni.";
+        renderButtons();
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
-        dialog.append(title,token,document.createElement("br"),label,status,controls,close);
+        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,close);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();update().catch(e=>status.textContent=e.message);
     }

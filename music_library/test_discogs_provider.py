@@ -2,6 +2,7 @@ import io
 import json
 import unittest
 from urllib.error import HTTPError
+from unittest.mock import patch
 from .discogs_provider import DiscogsProvider
 from .discogs_credentials import DiscogsSession
 
@@ -34,6 +35,25 @@ class DiscogsTests(unittest.TestCase):
         session.clear()
         with self.assertRaises(RuntimeError):
             session.provider()
+
+    def test_verified_session_survives_restore_and_resets_on_token_change(self):
+        session=DiscogsSession()
+        self.assertFalse(session.status()["verified"])
+        session.configure("test")
+        with patch.object(DiscogsProvider,"verify",return_value={"verified":True}):
+            self.assertTrue(session.verify()["verified"])
+        self.assertTrue(session.restore()["verified"])
+        self.assertTrue(session.status()["verified"])
+        session.configure("new")
+        self.assertFalse(session.status()["verified"])
+        with patch.object(DiscogsProvider,"verify",return_value={"verified":True}):
+            session.verify()
+        with patch.object(DiscogsProvider,"verify",side_effect=RuntimeError("Offline")):
+            with self.assertRaises(RuntimeError):
+                session.verify()
+        self.assertFalse(session.status()["verified"])
+        session.clear()
+        self.assertFalse(session.status()["verified"])
 
     def test_invalid_id(self):
         with self.assertRaises(ValueError):
