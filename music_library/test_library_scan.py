@@ -8,6 +8,8 @@ from .auto_enrichment import AutoEnrichment
 from .catalog import Catalog
 from .metadata_overrides import effective
 from .musicbrainz_provider import MusicBrainzUnavailable
+from .itunes_provider import ITunesUnavailable
+from .coverart_provider import CoverArtUnavailable
 
 
 class ScanTests(unittest.TestCase):
@@ -72,7 +74,7 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(cover.call_count,2)
         self.provider.proposal.assert_not_called()
 
-    def test_source_backoff_is_pending_not_completed_and_web_is_not_started(self):
+    def test_failed_source_is_deferred_not_completed_and_web_is_not_started(self):
         self.track("Partial","label")
         self.auto.configure(online=True)
         self.auto.web_session.configure("test","serpapi")
@@ -80,11 +82,80 @@ class ScanTests(unittest.TestCase):
         self.auto.scan_start()
         self.auto.run_once()
         state=self.auto.scan_status()
-        self.assertTrue(state["active"])
-        self.assertEqual(state["pending"],1)
-        self.assertGreater(state["retry_seconds"],0)
+        self.assertFalse(state["active"])
+        self.assertEqual((state["pending"],state["completed"],state["unresolved"]),(0,0,1))
+        self.assertEqual(state["deferred_sources"],{"musicbrainz":"HTTP 503"})
+        self.assertEqual(state["retry_seconds"],0)
+        self.assertFalse(self.auto.run_once())
+        self.provider.proposal.assert_called_once()
+        with self.catalog.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM enrichment_attempts WHERE stage='musicbrainz'").fetchone()[0],0)
         self.assertEqual(self.auto.web_session.status()["remaining"],50)
         self.assertEqual(self.auto.web_session.status()["background_remaining"],0)
+
+    def test_two_failed_sources_do_not_block_remaining_local_work(self):
+        for name in ("Cover1","Cover2","Cover3"):
+            self.track(name,"cover")
+        partial=self.track("MissingFields","label")
+        with self.catalog.connect() as c:
+            c.execute("UPDATE tracks SET album='' WHERE id=?",(partial,))
+        self.auto.configure(online=True,itunes=True,coverart=True)
+        self.provider.proposal.side_effect=MusicBrainzUnavailable("HTTP 503")
+        self.auto.itunes_provider=Mock()
+        self.auto.itunes_provider.proposal.side_effect=ITunesUnavailable("HTTP 429")
+        self.auto.scan_start()
+        with patch.object(self.auto,"_cover",return_value=False) as cover,patch.object(self.auto,"_online_cover",side_effect=CoverArtUnavailable("Identificazione MusicBrainz: HTTP 503")) as remote_cover:
+            self.auto.run_once()
+            state=self.auto.scan_status()
+            self.assertTrue(state["active"])
+            self.assertEqual(set(state["deferred_sources"]),{"musicbrainz","itunes","coverart"})
+            for _ in range(5):
+                self.auto.run_once()
+            state=self.auto.scan_status()
+            self.assertFalse(state["active"])
+            self.assertEqual((state["pending"],state["completed"],state["unresolved"]),(0,0,4))
+            self.assertEqual(cover.call_count,3)
+            remote_cover.assert_called_once()
+        self.provider.proposal.assert_called_once()
+        self.auto.itunes_provider.proposal.assert_called_once()
+        self.provider.proposal.side_effect=None
+        self.auto.itunes_provider.proposal.side_effect=None
+        state=self.auto.scan_start()
+        self.assertEqual(state["deferred_sources"],{})
+        self.assertTrue(state["active"])
+
+    def test_background_suspends_after_second_consecutive_failure(self):
+        self.track("Partial","label")
+        self.auto.configure(online=True)
+        self.provider.proposal.side_effect=MusicBrainzUnavailable("HTTP 503")
+        self.auto.run_once()
+        self.assertGreater(self.auto.snapshot()["retry_seconds"],0)
+        self.assertEqual(self.auto.snapshot()["suspended_sources"],{})
+        with self.auto._lock:
+            self.auto._net_retry=0
+        self.auto.run_once()
+        self.assertEqual(self.auto.snapshot()["suspended_sources"],{"musicbrainz":"HTTP 503"})
+        self.assertEqual(self.auto.snapshot()["retry_seconds"],0)
+        self.assertFalse(self.auto.run_once())
+        self.assertEqual(self.provider.proposal.call_count,2)
+        self.provider.proposal.side_effect=None
+        self.auto.configure(retry=True)
+        self.assertEqual(self.auto.snapshot()["suspended_sources"],{})
+        self.auto.run_once()
+        self.assertEqual(self.provider.proposal.call_count,3)
+
+    def test_verify_reopens_suspended_source(self):
+        self.track("Partial","label")
+        self.auto.configure(online=True)
+        self.provider.verify.side_effect=MusicBrainzUnavailable("HTTP 503")
+        self.assertFalse(self.auto.verify_online()["verified"])
+        self.assertEqual(self.auto.snapshot()["suspended_sources"],{"musicbrainz":"HTTP 503"})
+        self.assertFalse(self.auto.run_once())
+        self.provider.verify.side_effect=None
+        self.assertTrue(self.auto.verify_online()["verified"])
+        self.assertEqual(self.auto.snapshot()["suspended_sources"],{})
+        self.assertTrue(self.auto.run_once())
+        self.provider.proposal.assert_called_once()
 
     def test_disabled_source_or_missing_genre_remains_for_review(self):
         tid=self.track("Partial","label")

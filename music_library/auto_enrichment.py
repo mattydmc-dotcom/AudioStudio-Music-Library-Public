@@ -30,6 +30,13 @@ MISSING = "(" + " OR ".join([STAGES["cover"], STAGES["audio"],
 PREFERRED = (" LEFT JOIN locations l ON l.id=(SELECT id FROM locations "
              "WHERE track_id=t.id AND available=1 ORDER BY id LIMIT 1)")
 SCAN_STAGES = ("cover", "audio", "musicbrainz", "coverart", "itunes")
+# A manual sweep must never wait indefinitely for a failed provider.
+# Background mode allows one additional attempt after a cooldown.
+NETWORK_STAGES = {
+    "musicbrainz": ("_net_retry", "_error", "_network_failures"),
+    "itunes": ("_itunes_retry", "_itunes_error", "_itunes_failures"),
+    "coverart": ("_coverart_retry", "_coverart_error", "_coverart_failures"),
+}
 
 class AutoEnrichment:
     def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None, web_session=None):
@@ -43,6 +50,9 @@ class AutoEnrichment:
         self._lock = Lock()
         self._scan_lock = Lock()
         self._scan = None
+        self._manual_running = False
+        self._suspended = {}
+        self._failure_streak = {stage:0 for stage in NETWORK_STAGES}
         self._current, self._revision, self._error = None, 0, ""
         self._net_retry = 0
         self._network_failures = 0
@@ -87,23 +97,43 @@ class AutoEnrichment:
             c.execute("UPDATE enrichment_settings SET paused=COALESCE(?,paused),online=COALESCE(?,online),itunes=COALESCE(?,itunes),coverart=COALESCE(?,coverart) WHERE id=1",(paused,online,itunes,coverart))
             if retry:
                 c.execute("DELETE FROM enrichment_attempts")
-        if retry or online is True:
-            # Explicit retry may also clear a previous connection backoff.
-            with self._lock:
-                self._net_retry=0
-                self._error=""
+        with self._lock:
+            for stage,enabled in (("musicbrainz",online),("itunes",itunes),("coverart",coverart)):
+                if retry or enabled is True:
+                    self._reset_source_locked(stage)
+            if retry or online is True:
                 self._track_error=""
-        if retry or itunes is True:
-            with self._lock:
-                self._itunes_retry=0
-                self._itunes_error=""
-        if retry or coverart is True:
-            with self._lock:
-                self._coverart_retry=0
-                self._coverart_error=""
+            if retry or coverart is True or online is True:
                 self._mb_cache.clear()
+            # Cover Art Archive depends on MusicBrainz for release identity.
+            if online is True:
+                if self._suspended.get("coverart","").startswith("Identificazione MusicBrainz"):
+                    self._reset_source_locked("coverart")
         self._wake.set()
         return self.snapshot()
+
+    def _reset_source_locked(self, stage):
+        retry,error,_=NETWORK_STAGES[stage]
+        setattr(self,retry,0)
+        setattr(self,error,"")
+        self._failure_streak[stage]=0
+        self._suspended.pop(stage,None)
+
+    def _source_failure(self, stage, message, explicit=False):
+        with self._lock:
+            retry,error,total=NETWORK_STAGES[stage]
+            setattr(self,total,getattr(self,total)+1)
+            setattr(self,error,message)
+            self._failure_streak[stage]+=1
+            if (self._manual_running or explicit or self._failure_streak[stage]>=2):
+                self._suspended[stage]=message
+                setattr(self,retry,0)
+            else:
+                setattr(self,retry,time.monotonic()+120)
+
+    def _source_success(self, stage):
+        with self._lock:
+            self._reset_source_locked(stage)
 
     def _scan_stages(self, settings):
         return [stage for stage in SCAN_STAGES if
@@ -142,9 +172,11 @@ class AutoEnrichment:
                               STAGES[stage]+")",(stage,))
                 c.execute("UPDATE enrichment_settings SET paused=0 WHERE id=1")
             with self._lock:
-                self._net_retry=self._itunes_retry=self._coverart_retry=0
-                self._error=self._itunes_error=self._coverart_error=self._track_error=""
+                for stage in NETWORK_STAGES:
+                    self._reset_source_locked(stage)
+                self._track_error=""
                 self._mb_cache.clear()
+                self._manual_running=True
             self._scan={**totals,"active":True}
             self._wake.set()
             return self._scan_status_locked()
@@ -155,15 +187,18 @@ class AutoEnrichment:
 
     def _scan_status_locked(self):
         settings=self.settings()
-        stages=self._scan_stages(settings)
+        enabled=self._scan_stages(settings)
+        with self._lock:
+            deferred={stage:message for stage,message in self._suspended.items() if stage in enabled}
+        stages=[stage for stage in enabled if stage not in deferred]
         if self._scan is None:
             with self.catalog.connect() as c:
                 totals=self._scan_totals(c)
             return {**totals,"started":False,"active":False,"paused":settings["paused"],
-                    "stages":stages,"pending":0,"completed":0,"unresolved":0,"changed":0,"errors":0,"review":[]}
+                    "stages":enabled,"deferred_sources":deferred,"pending":0,"completed":0,"unresolved":0,"changed":0,"errors":0,"review":[]}
         if self._scan["active"]:
-            # A stage is pending only if enabled, still missing, and not attempted
-            # for this exact file. Network backoff is pending, not a finished task.
+            # Deferred sources are not reported as successfully completed. Their
+            # still-missing fields move to review once other usable stages finish.
             predicates=[]
             for stage in stages:
                 predicates.append("("+STAGES[stage]+" AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e "
@@ -175,7 +210,7 @@ class AutoEnrichment:
                               " COALESCE(SUM("+pending+"),0) AS pending,"
                               " COALESCE(SUM("+MISSING+" AND EXISTS (SELECT 1 FROM enrichment_attempts e "
                               "WHERE e.track_id=t.id AND e.digest=l.digest AND e.outcome='error'"
-                              " AND e.stage IN ("+",".join("'"+stage+"'" for stage in stages)+"))),0) AS errors"
+                              " AND e.stage IN ("+",".join("'"+stage+"'" for stage in enabled)+"))),0) AS errors"
                               +BASE+PREFERRED+
                               " JOIN enrichment_scan_targets q ON q.track_id=t.id AND q.digest=l.digest").fetchone()
                 missing_fields={"artist":"t.artist","title":"t.title","album":"t.album","label":"t.label",
@@ -192,19 +227,23 @@ class AutoEnrichment:
             self._scan.update(completed=row["complete"],pending=row["pending"],
                               unresolved=row["present"]-row["complete"]-row["pending"],
                               changed=count-row["present"],errors=row["errors"],
-                              active=bool(row["pending"]),review=review)
+                              active=bool(row["pending"]),review=review,deferred_sources=deferred)
         with self._lock:
+            if not self._scan["active"]:
+                self._manual_running=False
             current=self._current
             retry=max(0,int(max(self._net_retry if settings["online"] else 0,
                                 self._itunes_retry if settings["itunes"] else 0,
                                 self._coverart_retry if settings["coverart"] else 0)-time.monotonic()+.999))
-        return {**self._scan,"started":True,"paused":settings["paused"],"stages":stages,
+        return {**self._scan,"started":True,"paused":settings["paused"],"stages":enabled,
                 "current":current if self._scan["active"] else None,
                 "retry_seconds":retry if self._scan["active"] else 0}
 
     def _active(self, stage):
         settings = self.settings()
-        return not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"]) and (stage!="coverart" or settings["coverart"]) and (stage!="web" or self.web_session.background_active())
+        with self._lock:
+            suspended=stage in self._suspended
+        return not suspended and not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"]) and (stage!="coverart" or settings["coverart"]) and (stage!="web" or self.web_session.background_active())
 
     def _pick(self, stage):
         seen=self.web_session.background_seen() if stage=="web" else []
@@ -229,7 +268,7 @@ class AutoEnrichment:
         web=self.web_session.status()
         with self._lock:
             return {**settings,"web":web,"current":self._current,"revision":self._revision,"message":self._error,
-                    "counts":counts,"stages":stages,"network_failures":self._network_failures,
+                    "counts":counts,"stages":stages,"suspended_sources":dict(self._suspended),"network_failures":self._network_failures,
                     "retry_seconds":max(0,int(self._net_retry-time.monotonic()+.999)),
                     "itunes_retry_seconds":max(0,int(self._itunes_retry-time.monotonic()+.999)),
                     "itunes_message":self._itunes_error,"itunes_failures":self._itunes_failures,
@@ -291,7 +330,10 @@ class AutoEnrichment:
         key=self._match_key(row,local)
         with self._lock:
             pending=key not in self._mb_cache and time.monotonic()<self._net_retry
+            unavailable=self._suspended.get("musicbrainz") if key not in self._mb_cache else None
             retry=self._net_retry
+        if unavailable:
+            raise CoverArtUnavailable("Identificazione MusicBrainz: "+unavailable)
         if pending:
             with self._lock:
                 self._coverart_retry=retry
@@ -364,51 +406,23 @@ class AutoEnrichment:
         return updated
 
     def verify_online(self, source="musicbrainz"):
-        if source=="coverart":
-            try:
-                self.coverart_provider.verify()
-            except (CoverArtUnavailable,ValueError) as exc:
-                message=str(exc)
-                with self._lock:
-                    self._coverart_failures+=1
-                    self._coverart_error=message
-                    self._coverart_retry=time.monotonic()+120
-                return {"verified":False,"message":message}
-            with self._lock:
-                self._coverart_error=""
-                self._coverart_retry=0
-            self._wake.set()
-            return {"verified":True,"message":"Connessione Cover Art Archive verificata."}
-        if source=="itunes":
-            try:
-                self.itunes_provider.verify()
-            except ITunesUnavailable as exc:
-                with self._lock:
-                    self._itunes_failures+=1
-                    self._itunes_error=str(exc)
-                    self._itunes_retry=time.monotonic()+120
-                return {"verified":False,"message":str(exc)}
-            with self._lock:
-                self._itunes_error=""
-                self._itunes_retry=0
-            self._wake.set()
-            return {"verified":True,"message":"Connessione catalogo iTunes verificata."}
-        if source!="musicbrainz":
+        providers={"musicbrainz":self.provider,"itunes":self.itunes_provider,"coverart":self.coverart_provider}
+        names={"musicbrainz":"MusicBrainz","itunes":"catalogo iTunes","coverart":"Cover Art Archive"}
+        if source not in providers:
             raise ValueError("Fonte non valida")
         try:
-            self.provider.verify()
-        except (MusicBrainzUnavailable,HTTPError,ValueError) as exc:
-            message=str(exc) if isinstance(exc,MusicBrainzUnavailable) else "Risposta MusicBrainz non valida."
-            with self._lock:
-                self._network_failures+=1
-                self._error=message
-                self._net_retry=time.monotonic()+120
+            providers[source].verify()
+        except (MusicBrainzUnavailable,ITunesUnavailable,CoverArtUnavailable,HTTPError,ValueError) as exc:
+            message=str(exc) if isinstance(exc,(MusicBrainzUnavailable,ITunesUnavailable,CoverArtUnavailable)) else "Risposta "+names[source]+" non valida."
+            self._source_failure(source,message,explicit=True)
             return {"verified":False,"message":message}
-        with self._lock:
-            self._error=""
-            self._net_retry=0
+        self._source_success(source)
+        if source=="musicbrainz":
+            with self._lock:
+                if self._suspended.get("coverart","").startswith("Identificazione MusicBrainz"):
+                    self._reset_source_locked("coverart")
         self._wake.set()
-        return {"verified":True,"message":"Connessione MusicBrainz verificata."}
+        return {"verified":True,"message":"Connessione "+names[source]+" verificata."}
 
     def run_once(self):
         worked=False
@@ -456,32 +470,13 @@ class AutoEnrichment:
                     updated=self._online(row,stage)
                 if updated is not None:
                     self._mark(row,stage,"updated" if updated else "no_match")
-                if stage=="musicbrainz":
-                    with self._lock:
-                        self._error=""
-                elif stage=="itunes":
-                    with self._lock:
-                        self._itunes_error=""
-                elif stage=="coverart" and updated is not None:
-                    with self._lock:
-                        self._coverart_error=""
-            except ITunesUnavailable as exc:
-                # Independent backoff: no failure is attributed to the track.
-                with self._lock:
-                    self._itunes_failures+=1
-                    self._itunes_retry=time.monotonic()+120
-                    self._itunes_error=str(exc)
-            except CoverArtUnavailable as exc:
-                with self._lock:
-                    self._coverart_failures+=1
-                    self._coverart_retry=time.monotonic()+120
-                    self._coverart_error=str(exc)
-            except MusicBrainzUnavailable as exc:
-                # A genuine network failure pauses online requests, not local work.
-                with self._lock:
-                    self._network_failures+=1
-                    self._net_retry=time.monotonic()+120
-                    self._error=str(exc)
+                if stage in NETWORK_STAGES and updated is not None:
+                    self._source_success(stage)
+            except (ITunesUnavailable,CoverArtUnavailable,MusicBrainzUnavailable) as exc:
+                # A connectivity problem is never a per-track no-match. Keep
+                # attempts retryable, but suspend the failing source for this
+                # manual sweep (or after two consecutive background failures).
+                self._source_failure(stage,str(exc))
             except Exception as exc:
                 # A bad query, malformed record, or local update failure MUST NOT
                 # block all following tracks in the queue.
@@ -500,6 +495,11 @@ class AutoEnrichment:
         while not self._stop.is_set():
             try:
                 worked=self.run_once()
+                # Finalize the sweep even if its progress window was closed.
+                with self._lock:
+                    manual=self._manual_running
+                if manual and not worked:
+                    self.scan_status()
             except Exception:
                 worked=False
                 with self._lock:

@@ -846,9 +846,12 @@ function startMusicLibrary() {
             progress.hidden=!state.started;
             progress.max=Math.max(1,state.targets);progress.value=state.started?(state.targets?state.targets-state.pending:1):0;
             detail.textContent=(state.started?(state.active?(state.paused?"In pausa":state.current?(names[state.current.stage]||state.current.stage)+" — "+state.current.title:state.retry_seconds?"In attesa di rete · "+state.retry_seconds+" s":"Analisi in corso…"):"Analisi terminata. I dati non reperiti restano da verificare."):"Pronta per l'analisi.")
-                +"\nFonti abilitate: "+state.stages.map(x=>names[x]).join(", ")+".\nLa ricerca web a crediti e l'AI sperimentale si avviano separatamente.";
+                +"\nFonti abilitate: "+state.stages.map(x=>names[x]).join(", ")+"."
+                +Object.entries(state.deferred_sources||{}).map(([source,reason])=>"\n"+(names[source]||source)+" sospesa: "+reason).join("")
+                +(Object.keys(state.deferred_sources||{}).length?"\nLe altre fonti proseguono. I dati non recuperati restano da verificare; puoi riprovare al termine.":"")
+                +"\nLa ricerca web a crediti e l'AI sperimentale si avviano separatamente.";
             detail.style.whiteSpace="pre-line";
-            start.textContent=state.active?"Analisi avviata":state.started?"Riprova dati mancanti":"Avvia analisi";
+            start.textContent=state.active?"Analisi avviata":state.started?(Object.keys(state.deferred_sources||{}).length?"Riprova fonti e dati mancanti":"Riprova dati mancanti"):"Avvia analisi";
             start.disabled=busy||state.active||(!state.started&&!state.targets);
             pause.textContent=state.paused?"Riprendi":"Metti in pausa";
             pause.disabled=busy||!state.active;
@@ -905,13 +908,15 @@ function startMusicLibrary() {
         const waiting=state.online&&state.retry_seconds>0;
         const waitingIT=state.itunes&&state.itunes_retry_seconds>0;
         const waitingCover=state.coverart&&state.coverart_retry_seconds>0;
-        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:waiting||waitingIT||waitingCover?"Completamento · attesa rete":"Completamento automatico";
+        const suspended=state.suspended_sources||{};
+        const hasSuspended=!!((state.online&&suspended.musicbrainz)||(state.itunes&&suspended.itunes)||(state.coverart&&suspended.coverart));
+        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:waiting||waitingIT||waitingCover?"Completamento · attesa rete":hasSuspended?"Completamento · fonti sospese":"Completamento automatico";
         enrichmentButton.title=(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori";
         const dialog=document.querySelector('[data-library-dialog="discogs"]');
         if(!dialog)return;
         const status=dialog.querySelector("[data-enrichment-status]");
         if(!status)return;
-        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:waiting||waitingIT||waitingCover?"Fonte online in attesa di rete":"In attesa di nuovi brani")+
+        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:waiting||waitingIT||waitingCover?"Fonte online in attesa di rete":hasSuspended?"Fonti non raggiungibili sospese; riprova quando vuoi":"In attesa di nuovi brani")+
             " · "+(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori sui brani"+
             (state.audio_available?"":" · Motori audio non disponibili");
         const summary=dialog.querySelector("[data-enrichment-summary]");
@@ -924,14 +929,14 @@ function startMusicLibrary() {
             }).join(" | ");
         }
         const network=dialog.querySelector("[data-enrichment-network]");
-        if(network)network.textContent="MusicBrainz: "+(!state.online?"disattivato":waiting?(state.message||"Rete non disponibile")+" Nuovo tentativo tra "+state.retry_seconds+" s.":state.message||"attivo")+
+        if(network)network.textContent="MusicBrainz: "+(!state.online?"disattivato":suspended.musicbrainz?"Sospesa: "+suspended.musicbrainz:waiting?(state.message||"Rete non disponibile")+" Nuovo tentativo tra "+state.retry_seconds+" s.":state.message||"attivo")+
             (state.network_failures?" · "+state.network_failures+" problemi di connessione nella sessione":"")+
             (state.track_error?" · Ultimo errore su brano: "+state.track_error:"");
         const itunesNetwork=dialog.querySelector("[data-enrichment-itunes]");
-        if(itunesNetwork)itunesNetwork.textContent="iTunes: "+(!state.itunes?"disattivato":waitingIT?(state.itunes_message||"Rete non disponibile")+" Nuovo tentativo tra "+state.itunes_retry_seconds+" s.":state.itunes_message||"attivo")+(state.itunes_failures?" · "+state.itunes_failures+" problemi di connessione nella sessione":"");
+        if(itunesNetwork)itunesNetwork.textContent="iTunes: "+(!state.itunes?"disattivato":suspended.itunes?"Sospesa: "+suspended.itunes:waitingIT?(state.itunes_message||"Rete non disponibile")+" Nuovo tentativo tra "+state.itunes_retry_seconds+" s.":state.itunes_message||"attivo")+(state.itunes_failures?" · "+state.itunes_failures+" problemi di connessione nella sessione":"");
         dialog.querySelector("[data-itunes-toggle]").textContent=state.itunes?"Disattiva iTunes":"Attiva iTunes";
         const coverNetwork=dialog.querySelector("[data-enrichment-coverart]");
-        if(coverNetwork)coverNetwork.textContent="Cover Art Archive: "+(!state.coverart?"disattivato":waitingCover?(state.coverart_message||"Rete non disponibile")+" Nuovo tentativo tra "+state.coverart_retry_seconds+" s.":state.coverart_message||"attivo")+(state.coverart_failures?" · "+state.coverart_failures+" problemi di connessione nella sessione":"");
+        if(coverNetwork)coverNetwork.textContent="Cover Art Archive: "+(!state.coverart?"disattivato":suspended.coverart?"Sospesa: "+suspended.coverart:waitingCover?(state.coverart_message||"Rete non disponibile")+" Nuovo tentativo tra "+state.coverart_retry_seconds+" s.":state.coverart_message||"attivo")+(state.coverart_failures?" · "+state.coverart_failures+" problemi di connessione nella sessione":"");
         dialog.querySelector("[data-coverart-toggle]").textContent=state.coverart?"Disattiva copertine online":"Attiva copertine online";
         dialog.querySelector("[data-online-toggle]").textContent=state.online?"Disattiva MusicBrainz":"Attiva MusicBrainz";
         dialog.querySelector("[data-pause-toggle]").textContent=state.paused?"Riprendi":"Metti in pausa";
