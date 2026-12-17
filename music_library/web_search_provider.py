@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
 from .discogs_provider import NoRedirect
 from .web_label_matching import suggest_labels
+from .metadata_matching import split_title
 
 ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 SERP_ENDPOINT = "https://serpapi.com/search.json"
@@ -53,7 +54,12 @@ def search_query(artist, title):
     t = " ".join(str(title or "").split())[:220]
     if not a or not t:
         raise ValueError("Occorrono artista e titolo per la ricerca web")
-    return a + " " + t + " music release label"
+    # Quote the base song name, not the full mix suffix: release pages often omit it.
+    base,version=split_title(t)
+    match=re.search(r"\s*[\[(]([^\])]+)[\])]\s*$|\s+-\s+(.+)$",t) if version else None
+    base_title=t[:match.start()].strip() if match else t
+    mix=(match.group(1) or match.group(2)) if match else ""
+    return a.replace('"'," ")+' "'+base_title.replace('"'," ")+'" '+(mix+" " if mix else "")+"label"
 
 def result_rank(item):
     host=urlsplit(item["url"]).hostname or ""

@@ -560,13 +560,13 @@ function startMusicLibrary() {
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;width:min(760px,88vw);max-height:85vh;overflow:auto";
         const title=document.createElement("h3");title.textContent="Ricerca web automatica · Test";
-        const explanation=document.createElement("p");explanation.textContent="Ricerca fino a 10 brani con dati o copertina mancanti. SerpApi: piano gratuito senza carta; Brave: chiave personale e account con carta. Ogni ricerca usa il credito del servizio. Vengono inviati solo artista e titolo; i risultati restano in memoria fino alla chiusura dell'app. Verifica la release prima di salvare; puoi anche autorizzare il salvataggio automatico delle sole etichette concordanti.";
+        const explanation=document.createElement("p");explanation.textContent="Ricerca fino a 10 brani con etichetta mancante. Per ora il recupero web automatico delle copertine non è attivo. SerpApi: piano gratuito senza carta; Brave: chiave personale e account con carta. Ogni ricerca usa il credito del servizio. Vengono inviati solo artista e titolo; i risultati restano in memoria fino alla chiusura dell'app. Verifica la release prima di salvare; puoi anche autorizzare il salvataggio automatico delle sole etichette concordanti.";
         const service=document.createElement("select");service.setAttribute("aria-label","Servizio di ricerca");
         for(const [v,n] of [["serpapi","Google · SerpApi"],["brave","Brave Search"]]){const o=document.createElement("option");o.value=v;o.textContent=n;service.append(o);}
         const token=document.createElement("input");token.type="password";token.placeholder="Chiave API personale";token.autocomplete="off";token.setAttribute("aria-label","Chiave API");
         const autoLabel=document.createElement("input");autoLabel.type="checkbox";
         const autoLabelRow=document.createElement("p");const autoLabelText=document.createElement("label");
-        autoLabelText.append(autoLabel,document.createTextNode(" Completa automaticamente l’etichetta mancante quando almeno due siti concordano e artista, titolo e versione corrispondono"));
+        autoLabelText.append(autoLabel,document.createTextNode(" Completa automaticamente l’etichetta mancante se una fonte di catalogo e un secondo sito con il mix corrispondente concordano"));
         autoLabelRow.append(autoLabelText);
         const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
         const status=document.createElement("p");status.setAttribute("role","status");
@@ -601,7 +601,7 @@ function startMusicLibrary() {
                     previous=hash;output.replaceChildren();
                     if(!list.length){const p=document.createElement("p");p.textContent="Nessun risultato in attesa.";output.append(p);}
                     for(const row of list){
-                        const line=document.createElement("p");const text=document.createTextNode([row.artist,row.title].filter(Boolean).join(" — ")+" · "+row.count+" risultati "+(row.auto_applied?"· Etichetta salvata: "+row.auto_applied+" ":row.labels?.length===1?"· Etichetta proposta: "+row.labels[0].label+" ":row.labels?.length>1?"· Etichette discordanti ":""));
+                        const line=document.createElement("p");const text=document.createTextNode([row.artist,row.title].filter(Boolean).join(" — ")+" · "+row.count+" risultati "+(row.auto_applied?"· Etichetta salvata: "+row.auto_applied+" ":row.labels?.length===1?"· Etichetta proposta: "+row.labels[0].label+" · "+row.labels[0].domain_count+" siti concordanti ":row.labels?.length>1?"· Etichette discordanti ":""));
                         const open=document.createElement("button");open.textContent="Verifica";open.onclick=()=>{dialog.close();webLookup(row.track_id);};
                         const dismiss=document.createElement("button");dismiss.textContent="Scarta";dismiss.onclick=async()=>{dismiss.disabled=true;try{await api.library_web_dismiss(row.track_id);await update();}catch(e){status.textContent=e.message;dismiss.disabled=false;}};
                         line.append(text,open,dismiss);output.append(line);

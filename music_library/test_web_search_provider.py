@@ -20,6 +20,7 @@ class WebSearchTests(unittest.TestCase):
             self.assertEqual(request.get_header("X-subscription-token"),"test-key")
             self.assertEqual(timeout,20)
             self.assertIn("Extended Mix",parse_qs(urlsplit(request.full_url).query)["q"][0])
+            self.assertIn('"Track"',parse_qs(urlsplit(request.full_url).query)["q"][0])
             self.assertNotIn("test-key",request.full_url)
             return io.BytesIO(json.dumps({"web":{"results":[
                 {"title":"<b>Track</b>","description":"Music &amp; label","url":"https://example.com/release#track"},

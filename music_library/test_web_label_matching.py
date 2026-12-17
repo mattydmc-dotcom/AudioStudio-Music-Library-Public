@@ -57,3 +57,48 @@ class WebLabelTests(unittest.TestCase):
         self.assertEqual(found[0]["label_match"],"review")
         self.assertFalse(labels[0]["auto_eligible"])
         self.assertFalse(suggest_labels([release],"Artist","Track (Extended Mix)","Different EP")[1])
+
+    def test_release_and_video_corroboration_from_reported_search(self):
+        release=result("Dutch Force - Another Day Another Riff [High Contrast ...",
+                       "Another Day Another Riff. Dutch Force. Release Date. 2026-12-11. Label. High Contrast Recordings (Be Yourself Music).",
+                       "beatport.com","/release/another-day-another-riff/7704123")
+        video=result("Dutch Force - Another Day Another Riff (Extended Mix) [HIGH ...",
+                     "J’AIME TRANCE *Release: 11-12-2026* *Label: HIGH CONTRAST RECORDINGS* *Catalog N° HCR484D* ...",
+                     "youtube.com","/watch?v=R_bFXe68NGE")
+        found,labels=suggest_labels([release,video],"Dutch Force","Another Day Another Riff (Extended Mix)","Another Day Another Riff")
+        self.assertEqual(len(labels),1)
+        self.assertEqual(labels[0]["label"],"High Contrast Recordings (Be Yourself Music)")
+        self.assertEqual(labels[0]["domain_count"],2)
+        self.assertEqual(labels[0]["exact_count"],1)
+        self.assertTrue(labels[0]["auto_eligible"])
+        self.assertEqual(labels[0]["sources"][0]["domain"],"beatport.com")
+        self.assertTrue(all(r["suggested_label"]==labels[0]["label"] for r in found))
+
+    def test_artist_collaboration_and_ep_suffix(self):
+        results=[result("Ronski Speed, Paul van Dyk, Key4050 - Walk On The Sun (Extended) - Chart Stats",
+                        "LabelVANDIT RECORDS Preview Buy","beatstats.com")]
+        found,labels=suggest_labels(results,"Paul Van Dyk X Key4050 X Ronski Speed","Walk On The Sun (Extended)","Walk On The Sun")
+        self.assertEqual(labels[0]["label"],"VANDIT RECORDS")
+        self.assertFalse(labels[0]["auto_eligible"])
+        ep=result("Eximinds & Olga Murphy — Fourth Dimension","Label: EXIMINDS AIRLINES · Released: 11 December 2026","playednext.com","/morceaux/1897987-eximinds-and-olga-murphy-fourth-dimension")
+        self.assertEqual(suggest_labels([ep],"Eximinds & Olga Murphy","Fourth Dimension (Extended Mix)","Fourth Dimension EP")[1][0]["label"],"EXIMINDS AIRLINES")
+
+    def test_rejects_secondary_only_auto_and_contradictory_mix(self):
+        video=result("Track (Extended Mix) by Artist","*Label: Example Records*","youtube.com","/watch?v=123")
+        short=result("Track (Extended Mix) by Artist","Label: Example Records","youtu.be","/123")
+        secondary=result("Track (Extended Mix) by Artist","Label: Example Records","beatstats.com")
+        primary=result("Track (Radio Edit) by Artist [Example Records]","","beatport.com","/release/track/1")
+        found,labels=suggest_labels([video,short,secondary,primary],"Artist","Track (Extended Mix)")
+        self.assertFalse(labels[0]["auto_eligible"])
+        self.assertEqual(labels[0]["domain_count"],2)
+        self.assertNotIn("suggested_label",found[-1])
+        direct=result("Track (Extended Mix) by Artist [Example Records]","","beatport.com","/track/track/1")
+        self.assertFalse(suggest_labels([video,direct,result("Track (Extended Mix) by Artist","Label: Different Records","beatstats.com")],"Artist","Track (Extended Mix)")[1][0]["auto_eligible"])
+
+    def test_parenthetical_conflicting_qualifiers_do_not_merge(self):
+        entries=[result("Track by Artist [Example Records (UK)]","","beatport.com","/release/track/1"),
+                 result("Track by Artist","Label: Example Records (US)","beatstats.com"),
+                 result("Track by Artist","Label: Example Records","youtube.com","/watch?v=1")]
+        _,labels=suggest_labels(entries,"Artist","Track")
+        self.assertEqual(len(labels),3)
+        self.assertTrue(all(not label["auto_eligible"] for label in labels))

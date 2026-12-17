@@ -3,10 +3,15 @@ import re
 from urllib.parse import urlsplit
 from .metadata_matching import normalize,split_title
 
-DOMAINS=("beatport.com","traxsource.com","bandcamp.com","junodownload.com","beatstats.com")
-JOIN_WORDS={"and","feat","ft","featuring","vs","with"}
+PRIMARY_DOMAINS=("beatport.com","traxsource.com","bandcamp.com","junodownload.com","discogs.com","musicbrainz.org")
+SECONDARY_DOMAINS=("beatstats.com","trancehq.live","playednext.com","1001tracklists.com","songstats.com")
+VIDEO_DOMAINS=("youtube.com","youtu.be")
+DOMAINS=PRIMARY_DOMAINS+SECONDARY_DOMAINS+VIDEO_DOMAINS
+JOIN_WORDS={"and","feat","ft","featuring","vs","with","x"}
+VERSION_MARKER=re.compile(r"\b(?:remix|mix|extended|original|radio edit|dub|instrumental|remaster(?:ed)?|edit|version)\b")
+RELEASE_PATHS=("/release/","/album/","/title/")
 # Explicit separators or recognised next metadata field; never infer a label from a genre.
-END_FIELD=re.compile(r"\s*(?:[|·•;]|\.{2,}|…|\.\s+)|\s+(?=(?:Release Date|Released|Data di uscita|Data di pubblicazione|Genere|Catalog(?:ue)?|Genre|BPM|Key|Duration|Time|Preview|Buy|Chart Stats|Track profile|Read more|Add to)\b)",re.I)
+END_FIELD=re.compile(r"\s*(?:[|·•;]|\.{2,}|…|\.\s+|\*+(?=\s|$))|\s+(?=(?:Release Date|Released|Data di uscita|Data di pubblicazione|Genere|Catalog(?:ue)?|Genre|BPM|Key|Duration|Time|Preview|Buy|Chart Stats|Track profile|Read more|Add to)\b)",re.I)
 # The glued form "LabelJOOF AURA" occurs in indexed track profiles; use a separate case-safe check.
 GLUED=re.compile(r"\bLabel(?=[A-Z])")
 
@@ -28,13 +33,24 @@ def domain_for(url):
         return None
     if domain=="junodownload.com" and "/products/" not in path:
         return None
-    return domain
+    if domain in ("discogs.com","musicbrainz.org","trancehq.live") and "/release/" not in path:
+        return None
+    if domain=="playednext.com" and not any(p in path for p in ("/morceaux/","/tracks/","/track/")):
+        return None
+    if domain in ("1001tracklists.com","songstats.com") and "/track/" not in path:
+        return None
+    if domain=="youtube.com" and path!="/watch":
+        return None
+    if domain=="youtu.be" and path in ("","/"):
+        return None
+    # Short YouTube links and full links are the same source, not a second domain.
+    return "youtube.com" if domain=="youtu.be" else domain
 
 def phrase(needle,haystack):
     return bool(needle and (" "+needle+" ") in (" "+haystack+" "))
 
 def clean_label(value):
-    value=" ".join(str(value or "").strip(" \t:.-|·•[]\"“”").split())
+    value=" ".join(str(value or "").strip(" \t:.-|·•[]*\"“”").split())
     key=normalize(value)
     if not 2<=len(value)<=90 or not key or len(key.split())>9 or not any(c.isalpha() for c in value):
         return None
@@ -65,66 +81,130 @@ def explicit_labels(item,domain):
     if isinstance(supplemental,list):
         sources.extend(x for x in supplemental if isinstance(x,str))
     for src in sources:
-        # General label marker requires punctuation/space; only exact "Label[A-Z]" allows concatenation.
-        markers=list(re.finditer(r"\b(?:record\s+label|label|etichetta(?:\s+discografica)?)(?:\s*[:：.·•|]\s*|\s+)",src,re.I))
-        markers+=list(GLUED.finditer(src))
+        # Video descriptions must explicitly identify a label, not prose mentioning a label.
+        pattern=r"\b(?:record\s+label|label|etichetta(?:\s+discografica)?)"
+        if domain in VIDEO_DOMAINS:
+            pattern+=r"\s*[:：]\s*"
+        else:
+            pattern+=r"(?:\s*[:：.·•|]\s*|\s+)"
+        markers=list(re.finditer(pattern,src,re.I))
+        if domain not in VIDEO_DOMAINS:
+            markers+=list(GLUED.finditer(src))
         for m in markers:
             tail=src[m.end():].strip()
             parts=END_FIELD.split(tail,maxsplit=1)
             label=clean_label(parts[0])
             if label:hits.append(label)
+    return merge_label_aliases(hits)
+
+def merge_label_aliases(labels):
+    """Treat base label and one parent-company qualifier as the same label, never two differing qualifiers."""
     unique={}
-    for label in hits:
+    for label in labels:
         unique.setdefault(normalize(label),label)
+    qualified={}
+    for key,label in unique.items():
+        match=re.fullmatch(r"(.+?)\s+\([^()]+\)",label)
+        if match:
+            qualified.setdefault(normalize(match.group(1)),[]).append(key)
+    for base,keys in qualified.items():
+        if base in unique and len(keys)==1:
+            unique.pop(base)
     return list(unique.values())
 
+def alias_keys(labels):
+    keys={}
+    for label in labels:
+        keys.setdefault(normalize(label),label)
+    mapping={key:key for key in keys}
+    merged=merge_label_aliases(keys.values())
+    for label in merged:
+        match=re.fullmatch(r"(.+?)\s+\([^()]+\)",label)
+        if match and normalize(match.group(1)) in keys and keys[normalize(match.group(1))] not in merged:
+            mapping[normalize(match.group(1))]=normalize(label)
+    return mapping,keys
+
+def album_matches(album,base,combined):
+    if not album:
+        return True
+    # A local "Track EP" or "Track - Single" and its track name are compatible.
+    simple=re.sub(r"\s+(?:ep|single)$","",album)
+    return simple==base or phrase(album,combined)
+
 def suggest_labels(results,artist,title,album=""):
-    """Return enriched results and label candidates; auto eligibility requires two agreeing domains."""
+    """Suggest labels from indexed facts, with primary-catalog and exact-version safeguards."""
     base,version=split_title(title)
     artist_words=set(normalize(artist).split())-JOIN_WORDS
     album_name=normalize(album)
-    grouped={}
-    ambiguous=False
     output=[]
+    matches=[]
+    ambiguous=False
     for item in results:
         result=dict(item)
+        output.append(result)
         domain=domain_for(result.get("url",""))
+        if not domain:
+            continue
         heading=normalize(result.get("title"))
         details=normalize(result.get("description"))
         combined=heading+" "+details
         title_ok=phrase(base,heading)
         artist_ok=bool(artist_words and artist_words<=set(combined.split()))
-        album_ok=not album_name or album_name==base or phrase(album_name,combined)
-        version_ok=not version or phrase(version,combined)
-        if domain and title_ok and artist_ok and album_ok:
-            labels=explicit_labels(result,domain)
-            if len(labels)>1:
-                ambiguous=True
-            if len(labels)==1:
-                label=labels[0]
-                # If a local version is specified, absent/other versions are only manual leads.
-                strong=bool(version_ok and artist_words<=set(heading.split()) and (not version or phrase(version,heading)))
-                if not version and re.search(r"\b(?:remix|extended|radio edit|dub|instrumental|remaster(?:ed)?|club mix|edit)\b",heading):
-                    strong=False
-                if version and not version_ok:
-                    # An indexed release page can omit the mix; a track page for another mix is unsafe.
-                    if "/release/" not in result["url"] and "/album/" not in result["url"]:
-                        output.append(result)
-                        continue
-                result["suggested_label"]=label
-                result["label_match"]="exact" if strong else "review"
-                key=normalize(label)
-                group=grouped.setdefault(key,{"label":label,"sources":[],"domains":set(),"exact_domains":set()})
-                group["domains"].add(domain)
-                if strong:group["exact_domains"].add(domain)
-                group["sources"].append({"url":result["url"],"domain":domain,"exact":strong})
-        output.append(result)
+        album_ok=album_matches(album_name,base,combined)
+        path=urlsplit(result["url"]).path.lower()
+        release_page=any(x in path for x in RELEASE_PATHS)
+        if not title_ok or not artist_ok or (release_page and not album_ok):
+            continue
+        heading_version=bool(version and phrase(version,heading))
+        # Never pass another explicit mix/version off as this one.
+        if version and not heading_version and VERSION_MARKER.search(heading):
+            continue
+        if version and not phrase(version,combined) and not release_page and VERSION_MARKER.search(details):
+            continue
+        labels=explicit_labels(result,domain)
+        if len(labels)>1:
+            ambiguous=True
+        if len(labels)!=1:
+            continue
+        label=labels[0]
+        artist_exact=artist_words<=set(heading.split())
+        exact=bool(artist_exact and album_ok and (heading_version if version else not VERSION_MARKER.search(heading)))
+        # The primary release may omit a track's mix name. It can corroborate an exact
+        # track from another domain if the known album is compatible and no other mix is named.
+        primary_release=bool(domain in PRIMARY_DOMAINS and release_page and artist_exact and album_ok and not VERSION_MARKER.search(heading))
+        result["suggested_label"]=label
+        result["label_match"]="exact" if exact else "review"
+        matches.append((result,label,domain,exact,primary_release))
+    mapping,keys=alias_keys([label for _,label,_,_,_ in matches])
+    grouped={}
+    for result,label,domain,exact,primary_release in matches:
+        key=mapping[normalize(label)]
+        # Keep the canonical, qualified label when two sources use base/qualified forms.
+        canonical=keys[key]
+        group=grouped.setdefault(key,{"label":canonical,"sources":[],"domains":set(),"exact_domains":set(),"primary_domains":set(),"primary_display":False,"results":[]})
+        if domain in PRIMARY_DOMAINS and not group["primary_display"]:
+            group["label"]=label
+            group["primary_display"]=True
+        group["results"].append(result)
+        group["domains"].add(domain)
+        if exact:
+            group["exact_domains"].add(domain)
+        if domain in PRIMARY_DOMAINS and (exact or primary_release):
+            group["primary_domains"].add(domain)
+        group["sources"].append({"url":result["url"],"domain":domain,"exact":exact,
+                                 "primary":domain in PRIMARY_DOMAINS and (exact or primary_release)})
     proposals=[]
     for group in grouped.values():
-        sources=sorted(group["sources"],key=lambda x:not x["exact"])
+        for result in group["results"]:
+            result["suggested_label"]=group["label"]
+        sources=sorted(group["sources"],key=lambda x:(not x["primary"],not x["exact"]))
+        # An authoritative catalog plus a different exact track source. A pair of
+        # user videos or secondary indexes alone never triggers automatic writing.
+        agreement=any(primary!=exact for primary in group["primary_domains"] for exact in group["exact_domains"])
         proposals.append({"label":group["label"],"sources":sources,"domain_count":len(group["domains"]),
-                          "exact_count":len(group["exact_domains"]),"auto_eligible":False})
+                          "exact_count":len(group["exact_domains"]),"auto_eligible":agreement})
     proposals.sort(key=lambda x:(-x["exact_count"],-x["domain_count"]))
-    if not ambiguous and len(proposals)==1 and proposals[0]["exact_count"]>=2:
-        proposals[0]["auto_eligible"]=True
+    if ambiguous or len(proposals)!=1:
+        for proposal in proposals:
+            proposal["auto_eligible"]=False
     return output,proposals

@@ -17,7 +17,7 @@ from .web_search_provider import WebSearchSession
 STAGES = {
     "cover": "(d.cover IS NULL OR d.cover='')",
     "audio": "("+SORTS["bpm"]+" IS NULL OR "+FILTERS["key"]+" IS NULL)",
-    "web": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.label='' OR t.genre='' OR t.year IS NULL OR d.cover IS NULL OR d.cover=''))",
+    "web": "(TRIM(COALESCE(t.artist,''))<>'' AND TRIM(COALESCE(t.title,''))<>'' AND TRIM(COALESCE(t.label,''))='')",
     "musicbrainz": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.label='' OR t.year IS NULL))",
     "coverart": "(t.artist<>'' AND t.title<>'' AND (d.cover IS NULL OR d.cover=''))",
     "itunes": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.year IS NULL))",
@@ -104,7 +104,6 @@ class AutoEnrichment:
                " WHERE l.digest IS NOT NULL AND "+STAGES[stage]+
                (" AND EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover')" if stage=="coverart" else "")+
                " AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage=?)"+
-               (" AND (d.cover IS NOT NULL AND d.cover<>'' OR EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover'))" if stage=="web" else "")+
                (" AND t.id NOT IN ("+",".join("?" for _ in seen)+")" if seen else "")+
                " ORDER BY l.id LIMIT 1")
         with self.catalog.connect() as c:
@@ -309,6 +308,9 @@ class AutoEnrichment:
                 continue
             row=self._pick(stage)
             if not row:
+                if stage=="web":
+                    # No more eligible missing-label tracks; end the explicit test.
+                    self.web_session.background_stop()
                 continue
             worked=True
             with self._lock:

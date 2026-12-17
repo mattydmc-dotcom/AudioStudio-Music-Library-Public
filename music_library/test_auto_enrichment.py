@@ -243,6 +243,28 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.assertEqual(effective(self.catalog,self.track)["label"],"Example Records")
         self.assertEqual(self.auto.web_session.status()["auto_label_count"],0)
 
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_web_batch_only_uses_requests_for_missing_labels_and_finishes(self,analyze,cover):
+        from .web_search_provider import WebSearchSession
+        import json
+        with self.catalog.connect() as c:
+            c.execute("UPDATE tracks SET label='Known Records' WHERE id=?",(self.track,))
+        other=self.catalog.add_track("Next",self.root/"next.wav",artist="Artist",digest="next")
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return io.BytesIO(json.dumps({"organic_results":[{"title":"Next by Artist [Example Records]","link":"https://www.beatport.com/track/next/1"}]}).encode())
+        self.auto.web_session=WebSearchSession(opener)
+        self.auto.web_session.configure("test","serpapi")
+        self.auto.web_session.background_start(10)
+        self.auto.run_once()
+        self.auto.run_once()
+        self.assertEqual(len(calls),1)
+        self.assertEqual(self.auto.web_session.pending_list()[0]["track_id"],other)
+        self.assertEqual(self.auto.web_session.status()["background_remaining"],0)
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Known Records")
+
     def test_local_bpm_precedes_analysis(self):
         from music_analysis import ANALYSIS_VERSION
         with self.catalog.connect() as c:
