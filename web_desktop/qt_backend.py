@@ -120,13 +120,28 @@ class DesktopBridge:
         missing=web_missing(catalog,track_id)
         return self._local_ai().review(row,results,missing["missing"],missing["missing_cover"])
 
+    def _ai_completion_service(self):
+        from music_library.ai_completion import AICompletion
+        if not hasattr(self, "_ai_completion"):
+            self._ai_completion = AICompletion(self._library_api().model.catalog,
+                                               self._web_session(), self._local_ai())
+        return self._ai_completion
+
+    def library_ai_find(self, track_id, auto_label=False):
+        return self._ai_completion_service().find(track_id, auto_label)
+
+    def library_ai_confirm(self, track_id, review_id, ids):
+        return self._ai_completion_service().confirm(track_id, review_id, ids)
+
     def library_ai_demo(self):
         from music_library.local_ai_trial import demo_data
         local,results=demo_data()
         return self._local_ai().review(local,results,["label","album","genre","year"],True)
 
     def library_ai_cancel(self):
-        if hasattr(self,"_ai_trial"):
+        if hasattr(self,"_ai_completion"):
+            self._ai_completion.cancel()
+        elif hasattr(self,"_ai_trial"):
             self._ai_trial.cancel()
 
     def library_web_missing(self, track_id):

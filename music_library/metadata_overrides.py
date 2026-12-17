@@ -66,11 +66,15 @@ def apply(catalog, proposal, fields):
                     raise ValueError("Anno non valido")
             elif not isinstance(value,str) or not value.strip() or len(value)>4096:
                 raise ValueError("Valore non valido")
+            field_url, field_identifier = source_url, identifier
+            if provider == "web" and "source_url" in change:
+                field_url = validate_url(change["source_url"])
+                field_identifier = sha256(field_url.encode("utf-8")).hexdigest()
             c.execute("""INSERT INTO metadata_overrides(track_id,field,value,provider,external_id,source_url)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(track_id,field) DO UPDATE SET
                 value=excluded.value,provider=excluded.provider,external_id=excluded.external_id,
                 source_url=excluded.source_url,updated_at=CURRENT_TIMESTAMP""",
-                (proposal["track_id"],field,json.dumps(value,ensure_ascii=False),provider,identifier,source_url))
+                (proposal["track_id"],field,json.dumps(value,ensure_ascii=False),provider,field_identifier,field_url))
     return {"updated":len(chosen)}
 
 
@@ -133,3 +137,4 @@ def apply_web_missing(catalog, track_id, changes, url):
             value=value.strip()
         proposal["changes"].append({"field":field,"current":row.get(field),"proposed":value})
     return apply(catalog,proposal,list(changes))
+

@@ -1,5 +1,6 @@
 """Rapid source trial never rebuilds or alters the stable catalog."""
 from importlib.metadata import PackageNotFoundError
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import os
@@ -13,7 +14,7 @@ class TrialLaunchTests(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.prepared=Path(tmp.name)
+        self.prepared=Path(tmp.name).resolve()
         self.portable=self.prepared/"AudioStudioMusicLibrary"
         self.runtime=self.prepared/".portable-build"/"python"/"tools"/"python.exe"
         for path in (self.runtime,self.portable/"portable.flag",self.portable/"AudioStudioMusicLibrary.exe",
@@ -43,12 +44,12 @@ class TrialLaunchTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertEqual(trial.name,TRIAL_NAME)
         self.assertEqual((trial/"music_library"/"covers"/"test.jpg").read_bytes(),b"fixture")
-        with sqlite3.connect(trial/"music_library"/"catalog.sqlite") as db:
+        with closing(sqlite3.connect(trial/"music_library"/"catalog.sqlite")) as db, db:
             self.assertEqual(db.execute("SELECT value FROM fixture").fetchone()[0],"stable")
             db.execute("UPDATE fixture SET value='trial'")
         self.assertEqual(stable.execute("SELECT value FROM fixture").fetchone()[0],"stable")
         self.assertEqual(ensure_trial_data(self.prepared,self.portable),(trial,False))
-        with sqlite3.connect(trial/"music_library"/"catalog.sqlite") as db:
+        with closing(sqlite3.connect(trial/"music_library"/"catalog.sqlite")) as db, db:
             self.assertEqual(db.execute("SELECT value FROM fixture").fetchone()[0],"trial")
 
     def test_refuse_unrecognized_existing_folder(self):

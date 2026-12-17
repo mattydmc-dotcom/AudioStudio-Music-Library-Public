@@ -433,7 +433,7 @@ function startMusicLibrary() {
     function renderAITrial(container,report){
         container.replaceChildren();
         const summary=document.createElement("p");
-        summary.textContent="AI locale · "+report.source_count+" fonti · "+report.seconds+" s · "+(report.candidate_count??report.proposals.length)+" candidati estratti · "+(report.selected_count??report.proposals.length)+" selezionati dall'AI · "+report.rejected+" ID non validi. Nessun dato salvato.";
+        summary.textContent="AI locale · "+report.source_count+" fonti · "+report.seconds+" s · "+(report.candidate_count??report.proposals.length)+" candidati estratti · "+(report.selected_count??report.proposals.length)+" selezionati dall'AI · "+report.rejected+" ID non validi. "+(report.saved?.length?report.saved.length+" campi salvati automaticamente.":"Nessun dato salvato.");
         container.append(summary);
         const names={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno",cover:"Pagina candidata per la copertina"};
         if(report.ai_error){const p=document.createElement("p");p.textContent="Risposta AI non valida: "+report.ai_error;container.append(p);}
@@ -564,6 +564,81 @@ function startMusicLibrary() {
                 if(dialog.open)showResults(response,"");
             }catch(e){const s=await api.library_web_status();remaining=s.remaining;throw e;}
         },apiControls,()=>configured&&remaining>0);
+        const autoLabel=document.createElement("input");autoLabel.type="checkbox";
+        const autoLabelOption=document.createElement("label");
+        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Salva automaticamente solo l’etichetta mancante quando le fonti della release concordano"));
+        function showAICompletion(report){
+            renderAITrial(aiOutput,report);
+            for(const saved of report.saved||[]){
+                const p=document.createElement("p");p.textContent="Salvata: "+saved.value;aiOutput.append(p);
+            }
+            const choices=document.createElement("div");
+            const selected=[];
+            const labels={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"};
+            function choice(option,conflict){
+                const row=document.createElement("label");row.style.display="block";
+                const input=document.createElement("input");
+                input.type=conflict?"radio":"checkbox";input.name="ai-"+report.review_id+"-"+option.field;
+                input.checked=!conflict;
+                row.append(input,document.createTextNode(" "+labels[option.field]+": "+option.value));
+                choices.append(row);selected.push([input,option.id]);
+            }
+            for(const p of report.proposals)choice(p,false);
+            for(const c of report.conflicts){
+                const group=document.createElement("p");group.textContent="Scegli "+labels[c.field]+" (facoltativo)";choices.append(group);
+                for(const option of c.options)choice(option,true);
+                const skip=document.createElement("label");skip.style.display="block";
+                const input=document.createElement("input");input.type="radio";input.name="ai-"+report.review_id+"-"+c.field;input.checked=true;
+                skip.append(input,document.createTextNode(" Non decidere ora"));choices.append(skip);
+            }
+            if(selected.length){
+                const title=document.createElement("h4");title.textContent="Applica i dati mancanti";aiOutput.append(title,choices);
+                const save=button("Salva dati selezionati",async()=>{
+                    const ids=selected.filter(([input])=>input.checked).map(([,id])=>id);
+                    if(!ids.length)throw Error("Seleziona almeno un dato");
+                    saving=true;close.disabled=true;
+                    try{
+                        const result=await api.library_ai_confirm(trackId,report.review_id,ids);
+                        status.textContent=result.updated+" campi completati";
+                        await refreshFilterOptions();await refresh(trackId);
+                        dialog.close();
+                    }finally{saving=false;close.disabled=false;}
+                },aiOutput,()=>selected.some(([input])=>input.checked));
+                choices.addEventListener("change",render);
+            }
+        }
+        button("Cerca e analizza con AI",async()=>{
+            aiOutput.replaceChildren();results.replaceChildren();lastResults=[];
+            status.textContent="Ricerca e analisi AI del brano in corso… (una richiesta web)";
+            const p=document.createElement("p");p.textContent="Ricerca in rete e interpretazione locale. Nessun tentativo automatico aggiuntivo.";
+            const cancel=document.createElement("button");cancel.textContent="Interrompi AI";cancel.onclick=()=>{cancel.disabled=true;api.library_ai_cancel().catch(e=>{p.textContent=e.message;});};
+            aiOutput.append(p,cancel);
+            aiRunning=true;
+            const allowAuto=autoLabel.checked;
+            autoLabel.disabled=true;
+            try{
+                const report=await api.library_ai_find(trackId,allowAuto);
+                if(!dialog.open)return;
+                remaining=report.remaining;
+                status.textContent=remaining+" richieste web disponibili";
+                if(report.complete||report.no_results){
+                    aiOutput.replaceChildren();
+                    p.textContent=report.complete?"Brano già completo. Nessuna ricerca effettuata.":"Nessun risultato web. Non è un’incongruenza.";
+                    aiOutput.append(p);return;
+                }
+                if(report.saved?.length){
+                    for(const saved of report.saved){
+                        const entry=localFields.find(([field])=>field===saved.field);
+                        if(entry){entry[1].parentElement.remove();localFields=localFields.filter(x=>x!==entry);}
+                    }
+                    await refreshFilterOptions();await refresh(trackId);
+                }
+                showAICompletion(report);
+            }catch(e){
+                if(dialog.open){aiOutput.replaceChildren();p.textContent=e.message;aiOutput.append(p);}
+                await readState();
+            }finally{aiRunning=false;autoLabel.disabled=false;}
+        },apiControls,()=>configured&&remaining>0&&(localFields.length>0||missingCover));
         button("Prova AI locale",async()=>{
             aiOutput.replaceChildren();
             const p=document.createElement("p");p.textContent="Analisi AI locale in corso… Caricamento e analisi possono richiedere fino a circa due minuti.";
@@ -592,7 +667,7 @@ function startMusicLibrary() {
             }catch(e){formStatus.textContent=e.message;}
             finally{saving=false;close.disabled=false;}
         },document.createDocumentFragment(),()=>localFields.length>0);
-        dialog.append(h,trackName,note,buttons,apiInfo,provider,token,apiControls,status,aiOutput,results,formTitle,fields,sourceLabel,formStatus,confirm,close);
+        dialog.append(h,trackName,note,buttons,apiInfo,provider,token,autoLabelOption,apiControls,status,aiOutput,results,formTitle,fields,sourceLabel,formStatus,confirm,close);
         dialog.addEventListener("cancel",e=>{if(saving)e.preventDefault();});
         dialog.addEventListener("close",()=>{if(aiRunning)api.library_ai_cancel().catch(()=>{});token.value="";dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();
