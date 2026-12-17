@@ -18,7 +18,7 @@ class WebSearchTests(unittest.TestCase):
             calls.append(request)
             self.assertEqual(request.host,"api.search.brave.com")
             self.assertEqual(request.get_header("X-subscription-token"),"test-key")
-            self.assertEqual(timeout,12)
+            self.assertEqual(timeout,20)
             self.assertIn("Extended Mix",parse_qs(urlsplit(request.full_url).query)["q"][0])
             self.assertNotIn("test-key",request.full_url)
             return io.BytesIO(json.dumps({"web":{"results":[
@@ -60,7 +60,7 @@ class WebSearchTests(unittest.TestCase):
         def opener(request,timeout):
             calls.append(request)
             self.assertEqual(request.host,"serpapi.com")
-            self.assertEqual(timeout,12)
+            self.assertEqual(timeout,20)
             q=parse_qs(urlsplit(request.full_url).query)
             self.assertEqual(q["engine"],["google"])
             self.assertEqual(q["api_key"],["private-key"])
@@ -109,6 +109,68 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(s.status()["remaining"],49)
         self.assertIn("Limite",s.status()["background_error"])
         self.assertNotIn("secret",str(s.status()))
+
+    def test_timeout_skips_one_track_and_resumes_after_backoff(self):
+        ticks=[0.0]
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            if len(calls)==1:raise TimeoutError("network timeout")
+            return io.BytesIO(json.dumps({"organic_results":[{"title":"Track","link":"https://beatstats.com/track/1","snippet":"Label"}]}).encode())
+        s=WebSearchSession(opener,clock=lambda:ticks[0])
+        s.configure("private","serpapi")
+        s.background_start(3)
+        self.assertIsNone(s.background_search("a","Artist","First"))
+        self.assertEqual(s.status()["background_remaining"],2)
+        self.assertEqual(s.status()["background_failed"],1)
+        self.assertEqual(s.status()["background_retry_seconds"],5)
+        self.assertFalse(s.background_active())
+        self.assertIsNone(s.background_search("b","Artist","Second"))
+        self.assertEqual(len(calls),1)
+        ticks[0]=5.0
+        self.assertTrue(s.background_active())
+        self.assertIsNone(s.background_search("a","Artist","First"))
+        self.assertTrue(s.background_search("b","Artist","Second"))
+        self.assertTrue(s.background_search("c","Artist","Third"))
+        self.assertFalse(s.background_active())
+        self.assertEqual(len(calls),3)
+        self.assertEqual(s.status()["remaining"],47)
+        self.assertEqual(s.status()["pending_count"],2)
+        self.assertEqual(s.status()["background_failed"],1)
+        self.assertEqual(s.status()["searched"],2)
+
+    def test_two_consecutive_network_errors_stop_batch(self):
+        ticks=[0.0]
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            raise HTTPError(request.full_url,503,"Busy",{},None)
+        s=WebSearchSession(opener,clock=lambda:ticks[0])
+        s.configure("private","serpapi")
+        s.background_start(5)
+        s.background_search("a","Artist","First")
+        self.assertEqual(s.status()["background_remaining"],4)
+        ticks[0]=5.0
+        s.background_search("b","Artist","Second")
+        self.assertEqual(s.status()["background_remaining"],0)
+        self.assertEqual(s.status()["background_failed"],2)
+        self.assertEqual(s.status()["remaining"],48)
+        self.assertFalse(s.background_active())
+        self.assertEqual(len(calls),2)
+
+    def test_last_inflight_request_is_not_reported_as_idle(self):
+        def opener(request,timeout):
+            self.assertTrue(s.status()["background_inflight"])
+            self.assertEqual(s.status()["background_remaining"],0)
+            with self.assertRaises(ValueError):
+                s.background_start(1)
+            return io.BytesIO(b'{"organic_results":[]}')
+        s=WebSearchSession(opener)
+        s.configure("private","serpapi")
+        s.background_start(1)
+        self.assertFalse(s.background_search("a","Artist","First"))
+        self.assertFalse(s.status()["background_inflight"])
+        self.assertEqual(s.status()["no_match"],1)
 
     def test_urls(self):
         for url in ("file:///x","http://example.com","https://localhost/a","https://192.168.1.1","https://example.com:123","https://example.com/\n"):

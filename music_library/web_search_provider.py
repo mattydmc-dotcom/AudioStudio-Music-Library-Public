@@ -1,9 +1,12 @@
 """Opt-in search and bounded background discovery, with session-only credentials/results."""
 import html
+from http.client import HTTPException
 import ipaddress
 import json
 import re
 from threading import RLock
+from time import monotonic
+import math
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
@@ -12,6 +15,9 @@ from .discogs_provider import NoRedirect
 ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 SERP_ENDPOINT = "https://serpapi.com/search.json"
 BACKGROUND_LIMIT = 10
+REQUEST_TIMEOUT = 20
+TRANSIENT_BACKOFF = 5
+MAX_CONSECUTIVE_FAILURES = 2
 SPECIALISTS = ("beatport.com","traxsource.com","bandcamp.com","junodownload.com")
 SESSION_LIMIT = 50
 
@@ -53,10 +59,16 @@ def result_rank(item):
     if any(host==domain or host.endswith("."+domain) for domain in SPECIALISTS):
         path=urlsplit(item["url"]).path.lower()
         return 0 if any(part in path for part in ("/track/","/release/","/album/")) else 1
-    return 2
+    # Secondary music-focused index; never outrank the direct store/release page.
+    if host=="beatstats.com" or host.endswith(".beatstats.com"):
+        return 2
+    return 3
+
+class WebSearchTransient(RuntimeError):
+    """A temporary network or service fault; the next track can be tried later."""
 
 class WebSearchSession:
-    def __init__(self, opener=None):
+    def __init__(self, opener=None, clock=monotonic):
         self._token=""
         self._provider="brave"
         self._remaining=SESSION_LIMIT
@@ -64,6 +76,12 @@ class WebSearchSession:
         self._lock=RLock()
         self._open=opener or build_opener(NoRedirect()).open
         self._background_remaining=0
+        self._background_inflight=False
+        self._retry_at=0
+        self._clock=clock
+        self._consecutive_failures=0
+        self._failed=0
+        self._last_failed=""
         self._seen=set()
         self._pending={}
         self._background_error=""
@@ -75,6 +93,9 @@ class WebSearchSession:
             return {"configured":bool(self._token),"provider":self._provider,"remaining":self._remaining,"limit":SESSION_LIMIT,
                     "background_remaining":self._background_remaining,"background_limit":BACKGROUND_LIMIT,
                     "background_error":self._background_error,"pending_count":len(self._pending),
+                    "background_inflight":self._background_inflight,"background_failed":self._failed,
+                    "background_last_failed":self._last_failed,
+                    "background_retry_seconds":max(0,math.ceil(self._retry_at-self._clock())),
                     "searched":self._searched,"no_match":self._no_match}
 
     def configure(self,token,provider="brave"):
@@ -88,6 +109,10 @@ class WebSearchSession:
             self._provider=provider
             self._generation+=1
             self._background_remaining=0
+            self._background_inflight=False
+            self._retry_at=0
+            self._consecutive_failures=self._failed=0
+            self._last_failed=""
             self._seen.clear()
             self._pending.clear()
             self._background_error=""
@@ -102,20 +127,24 @@ class WebSearchSession:
                 raise RuntimeError("Configura una chiave per la ricerca web automatica")
             if self._remaining<=0:
                 raise RuntimeError("Limite di ricerca per la sessione raggiunto")
-            if self._background_remaining:
+            if self._background_remaining or self._background_inflight:
                 raise ValueError("Il test web è già in corso")
             self._background_remaining=min(limit,self._remaining)
             self._background_error=""
+            self._last_failed=""
+            self._retry_at=0
+            self._consecutive_failures=0
         return self.status()
 
     def background_stop(self):
         with self._lock:
             self._background_remaining=0
+            self._retry_at=0
         return self.status()
 
     def background_active(self):
         with self._lock:
-            return bool(self._token and self._background_remaining and self._remaining)
+            return bool(self._token and self._background_remaining and self._remaining and not self._background_inflight and self._clock()>=self._retry_at)
 
     def background_seen(self):
         with self._lock:
@@ -159,7 +188,7 @@ class WebSearchSession:
 
     def _fetch(self,provider,request):
         try:
-            with self._open(request,timeout=12) as response:
+            with self._open(request,timeout=REQUEST_TIMEOUT) as response:
                 raw=response.read(2_000_001)
             if len(raw)>2_000_000:
                 raise ValueError()
@@ -184,11 +213,17 @@ class WebSearchSession:
                 raise RuntimeError("Limite richieste del servizio raggiunto") from None
             if exc.code==402:
                 raise RuntimeError("Credito API insufficiente") from None
+            if exc.code==408 or 500<=exc.code<=599:
+                raise WebSearchTransient("Servizio web temporaneamente non disponibile (HTTP "+str(exc.code)+")") from None
             raise RuntimeError("Ricerca web non disponibile (HTTP "+str(exc.code)+")") from None
-        except (URLError,TimeoutError,OSError):
-            raise RuntimeError("Ricerca web non raggiungibile o tempo scaduto") from None
+        except (URLError,TimeoutError,OSError,HTTPException):
+            raise WebSearchTransient("Ricerca web non raggiungibile o tempo scaduto") from None
         except (ValueError,AttributeError,TypeError):
             raise RuntimeError("Risposta della ricerca web non valida") from None
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError("Errore imprevisto del servizio web") from None
         results=[]
         seen=set()
         for item in items[:10]:
@@ -224,17 +259,31 @@ class WebSearchSession:
             provider,request,generation=self._reserve(query)
             self._background_remaining=max(0,min(self._background_remaining-1,self._remaining))
             self._seen.add(track_id)
+            self._background_inflight=True
         try:
             results=self._fetch(provider,request)
         except RuntimeError as exc:
             with self._lock:
                 if generation==self._generation:
-                    self._background_remaining=0
+                    self._background_inflight=False
+                    self._failed+=1
+                    self._last_failed=artist+" — "+title
                     self._background_error=str(exc)
+                    self._consecutive_failures+=1
+                    # Failed requests count against quota and are never silently retried.
+                    # Continue on the next track after an isolated temporary failure.
+                    if isinstance(exc,WebSearchTransient) and self._consecutive_failures<MAX_CONSECUTIVE_FAILURES and self._background_remaining:
+                        self._retry_at=self._clock()+TRANSIENT_BACKOFF
+                    else:
+                        self._background_remaining=0
+                        self._retry_at=0
             return None
         with self._lock:
             if generation!=self._generation:
                 return None
+            self._background_inflight=False
+            self._consecutive_failures=0
+            self._retry_at=0
             self._searched+=1
             if results:
                 self._pending[track_id]={"artist":artist,"title":title,"results":results}

@@ -544,9 +544,9 @@ function startMusicLibrary() {
         function render(){
             for(const b of controls.querySelectorAll("button"))b.disabled=busy||!b.allowed();
             status.textContent=(state.configured?(state.provider==="serpapi"?"SerpApi":"Brave")+" · "+state.remaining+" richieste disponibili":"Nessuna chiave configurata")+
-                " · "+(state.background_remaining?"Test attivo: "+state.background_remaining+" richieste rimanenti":"Test non attivo")+
-                " · "+(state.searched||0)+" brani cercati · "+(state.no_match||0)+" senza risultati · "+(state.pending_count||0)+" da verificare"+
-                (state.background_error?" · "+state.background_error:"");
+                " · "+(state.background_inflight?"Ricerca in corso · "+state.background_remaining+" richieste rimanenti":state.background_retry_seconds?"Attesa rete "+state.background_retry_seconds+" s · "+state.background_remaining+" richieste rimanenti":state.background_remaining?"Test attivo: "+state.background_remaining+" richieste rimanenti":"Test non attivo")+
+                " · "+(state.searched||0)+" brani cercati · "+(state.background_failed||0)+" errori · "+(state.no_match||0)+" senza risultati · "+(state.pending_count||0)+" da verificare"+
+                (state.background_error?" · Ultimo problema: "+(state.background_last_failed?state.background_last_failed+" · ":"")+state.background_error:"");
         }
         function button(label,fn,allowed=()=>true){
             const b=document.createElement("button");b.textContent=label;b.allowed=allowed;b.onclick=async()=>{
@@ -580,8 +580,8 @@ function startMusicLibrary() {
         }
         button("Ottieni chiave gratuita",()=>api.library_web_open("https://serpapi.com/users/sign_up"));
         button("Configura",async()=>{if(!token.value.trim())throw Error("Inserisci la chiave personale");try{await api.library_web_configure(token.value,service.value);}finally{token.value="";}});
-        button("Avvia test (10 brani)",()=>api.library_web_background_start(),()=>state.configured&&state.remaining>0&&!state.background_remaining);
-        button("Ferma test",()=>api.library_web_background_stop(),()=>state.background_remaining>0);
+        button("Avvia test (10 brani)",()=>api.library_web_background_start(),()=>state.configured&&state.remaining>0&&!state.background_remaining&&!state.background_inflight);
+        button("Ferma test",()=>api.library_web_background_stop(),()=>state.background_remaining>0||state.background_inflight);
         button("Disconnetti",()=>api.library_web_configure("",service.value),()=>state.configured);
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
         dialog.append(title,explanation,service,token,controls,status,output,close);
