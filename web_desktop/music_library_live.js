@@ -450,6 +450,10 @@ function startMusicLibrary() {
             container.append(p);
             for(const proposal of conflict.options)show(proposal,container);
         }
+        if(report.cover_saved){
+            const p=document.createElement("p");p.textContent="Copertina della release associata automaticamente · "+(report.cover_saved.provider==="discogs"?"Discogs":"Cover Art Archive");container.append(p);
+        }
+        if(report.cover_status){const p=document.createElement("p");p.textContent=report.cover_status;container.append(p);}
         if(report.cover_candidate){
             const p=document.createElement("p");p.textContent="Pagina candidata per la copertina originale (immagine non scaricata): "+report.cover_candidate.source_title;
             const link=document.createElement("button");link.textContent="Apri release";link.onclick=()=>api.library_web_open(report.cover_candidate.url).catch(e=>{p.textContent=e.message;});
@@ -462,7 +466,7 @@ function startMusicLibrary() {
         if(report.no_evidence?.length){
             const p=document.createElement("p");p.textContent="Nessuna evidenza disponibile nelle fonti per: "+report.no_evidence.map(f=>names[f]||f).join(", ")+". Non è un'incongruenza.";container.append(p);
         }
-        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate&&!report.unselected_candidates?.length){
+        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate&&!report.cover_saved&&!report.unselected_candidates?.length){
             const p=document.createElement("p");p.textContent="Nessuna proposta supportata dalle evidenze.";
             container.append(p);
         }
@@ -566,7 +570,7 @@ function startMusicLibrary() {
         },apiControls,()=>configured&&remaining>0);
         const autoLabel=document.createElement("input");autoLabel.type="checkbox";
         const autoLabelOption=document.createElement("label");
-        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Con l’AI, salva automaticamente i metadati mancanti verificati da fonti concordanti"));
+        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Con l’AI, salva metadati e copertine mancanti verificati (Discogs e MusicBrainz/Cover Art Archive)"));
         function showAICompletion(report){
             renderAITrial(aiOutput,report);
             for(const saved of report.saved||[]){
@@ -610,7 +614,7 @@ function startMusicLibrary() {
         button("Cerca e analizza con AI",async()=>{
             aiOutput.replaceChildren();results.replaceChildren();lastResults=[];
             status.textContent="Ricerca e analisi AI del brano in corso… (una richiesta web)";
-            const p=document.createElement("p");p.textContent="Ricerca in rete e interpretazione locale. Nessun tentativo automatico aggiuntivo.";
+            const p=document.createElement("p");p.textContent="Ricerca in rete e interpretazione locale. Se autorizzato, verifica anche la copertina nei cataloghi musicali.";
             const cancel=document.createElement("button");cancel.textContent="Interrompi AI";cancel.onclick=()=>{cancel.disabled=true;api.library_ai_cancel().catch(e=>{p.textContent=e.message;});};
             aiOutput.append(p,cancel);
             aiRunning=true;
@@ -626,8 +630,9 @@ function startMusicLibrary() {
                     p.textContent=report.complete?"Brano già completo. Nessuna ricerca effettuata.":"Nessun risultato web. Non è un’incongruenza.";
                     aiOutput.append(p);return;
                 }
-                if(report.saved?.length){
-                    for(const saved of report.saved){
+                if(report.cover_saved)missingCover=false;
+                if(report.saved?.length||report.cover_saved){
+                    for(const saved of report.saved||[]){
                         const entry=localFields.find(([field])=>field===saved.field);
                         if(entry){entry[1].parentElement.remove();localFields=localFields.filter(x=>x!==entry);}
                     }

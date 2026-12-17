@@ -143,4 +143,4 @@ class MusicBrainzProvider:
                    for field,value in values.items() if not local.get(field) and value]
         return {"track_id":local["id"],"provider":"musicbrainz","external_id":identifier,
                 "source_url":"https://musicbrainz.org/release/"+identifier,"changes":changes,
-                "release_title":release.get("title"),"release_year":year}
+                "release_title":release.get("title"),"release_year":year,"release_labels":labels}

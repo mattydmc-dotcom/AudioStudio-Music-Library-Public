@@ -7,8 +7,9 @@ from .metadata_overrides import WEB_FIELDS, apply, effective, is_missing, web_mi
 
 
 class AICompletion:
-    def __init__(self, catalog, web, ai):
+    def __init__(self, catalog, web, ai, artwork=None):
         self.catalog, self.web, self.ai = catalog, web, ai
+        self.artwork = artwork
         self._lock = Lock()
         self._cancel = Event()
         self._pending = None
@@ -82,6 +83,19 @@ class AICompletion:
                         if p["field"] == "album":
                             row["album"] = p["value"]
                     report["proposals"] = [p for p in report["proposals"] if p not in safe]
+            if auto_label and missing["missing_cover"] and self.artwork and not report.get("ai_error") and not report.get("rejected"):
+                if any(c["field"] in ("album", "year", "label") for c in report["conflicts"]):
+                    report["cover_status"] = "Copertina non modificata: release da verificare."
+                else:
+                    try:
+                        artwork = self.artwork.recover(track_id, report.get("cover_candidate"), self._cancel.is_set)
+                        if artwork.get("updated"):
+                            report["cover_saved"] = artwork
+                            report["cover_candidate"] = None
+                        else:
+                            report["cover_status"] = "Nessuna copertina verificata disponibile."
+                    except (OSError, RuntimeError, ValueError):
+                        report["cover_status"] = "Copertina non recuperata: catalogo o immagine non disponibili."
             # Source links and candidate values never come back from the UI.
             # Only IDs stored in the backend for this exact review can be applied.
             options = report["proposals"] + [p for conflict in report["conflicts"] for p in conflict["options"]]

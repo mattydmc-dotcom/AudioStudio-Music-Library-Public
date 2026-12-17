@@ -163,3 +163,27 @@ class AICompletionTests(unittest.TestCase):
         self.assertEqual({p["value"] for c in report["conflicts"] if c["field"]=="year"
                           for p in c["options"]},{"2025","2026"})
         self.assertIsNone(effective(self.catalog,self.track)["year"])
+
+    def test_artwork_is_opt_in_and_does_not_consume_extra_web_quota(self):
+        self.service.artwork = Mock()
+        self.service.artwork.recover.return_value = {"updated":1,"provider":"coverartarchive"}
+        report = self.service.find(self.track)
+        self.service.artwork.recover.assert_not_called()
+        report = self.service.find(self.track,True)
+        self.assertEqual(report["cover_saved"]["provider"],"coverartarchive")
+        self.assertIsNone(report["cover_candidate"])
+        self.assertEqual(self.web.search.call_count,2)
+
+    def test_artwork_not_attempted_when_release_conflicts(self):
+        self.service.artwork = Mock()
+        self.results[1]["description"] = "Label: Other Records"
+        report = self.service.find(self.track,True)
+        self.service.artwork.recover.assert_not_called()
+        self.assertIn("release da verificare",report["cover_status"])
+
+    def test_artwork_network_failure_preserves_metadata_report(self):
+        self.service.artwork = Mock()
+        self.service.artwork.recover.side_effect = RuntimeError("offline")
+        report = self.service.find(self.track,True)
+        self.assertIn("cover_status",report)
+        self.assertEqual([p["field"] for p in report["saved"]],["label"])

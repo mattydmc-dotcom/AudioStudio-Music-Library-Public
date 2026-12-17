@@ -123,8 +123,16 @@ class DesktopBridge:
     def _ai_completion_service(self):
         from music_library.ai_completion import AICompletion
         if not hasattr(self, "_ai_completion"):
-            self._ai_completion = AICompletion(self._library_api().model.catalog,
-                                               self._web_session(), self._local_ai())
+            from app_paths import DATA
+            from music_library.verified_artwork import VerifiedArtwork
+            catalog = self._library_api().model.catalog
+            def configured_discogs():
+                session = self._discogs_service().session
+                return session.provider() if session.status()["configured"] else None
+            artwork = VerifiedArtwork(catalog, DATA / "music_library" / "covers",
+                                      discogs=configured_discogs)
+            self._ai_completion = AICompletion(catalog, self._web_session(),
+                                               self._local_ai(), artwork=artwork)
         return self._ai_completion
 
     def library_ai_find(self, track_id, auto_label=False):
