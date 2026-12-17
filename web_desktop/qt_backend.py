@@ -53,12 +53,53 @@ class DesktopBridge:
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
         from music_library.metadata_overrides import effective
-        sites = {"web":"", "beatport":"site:beatport.com", "traxsource":"site:traxsource.com"}
+        sites = {"web":"", "beatport":"site:beatport.com", "traxsource":"site:traxsource.com", "bandcamp":"site:bandcamp.com", "covers":"cover artwork"}
         if source not in sites:
             raise ValueError("Fonte non valida")
         row=effective(self._library_api().model.catalog,track_id)
         query=" ".join(x for x in (row["artist"],row["title"],sites[source]) if x)
-        if not QDesktopServices.openUrl(QUrl("https://www.google.com/search?"+urlencode({"q":query}))):
+        if not QDesktopServices.openUrl(QUrl("https://www.google.com/search?"+urlencode({"q":query, **({"tbm":"isch"} if source=="covers" else {})}))):
+            raise RuntimeError("Impossibile aprire il browser")
+        return True
+
+    def _web_session(self):
+        from music_library.web_search_provider import WebSearchSession
+        if not hasattr(self, "_web_search_session"):
+            self._web_search_session=WebSearchSession()
+        return self._web_search_session
+
+    def library_web_status(self):
+        return self._web_session().status()
+
+    def library_web_configure(self, token):
+        return self._web_session().configure(token)
+
+    def library_web_find(self, track_id):
+        from music_library.metadata_overrides import web_missing
+        row=web_missing(self._library_api().model.catalog,track_id)
+        return self._web_session().search(row["artist"],row["title"])
+
+    def library_web_missing(self, track_id):
+        from music_library.metadata_overrides import web_missing
+        return web_missing(self._library_api().model.catalog,track_id)
+
+    def library_web_confirm(self, track_id, changes, url):
+        from music_library.metadata_overrides import apply_web_missing
+        return apply_web_missing(self._library_api().model.catalog,track_id,changes,url)
+
+    def library_web_cover(self, track_id):
+        from app_paths import DATA
+        from music_library.covers import import_missing_cover
+        path=QFileDialog.getOpenFileName(self._window,"Scegli una copertina verificata","","Immagini (*.jpg *.jpeg *.png *.webp)")[0]
+        if not path:
+            return {"updated":0}
+        return import_missing_cover(self._library_api().model.catalog,track_id,path,DATA/"music_library"/"covers")
+
+    def library_web_open(self, url):
+        from music_library.web_search_provider import source_url
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        if not QDesktopServices.openUrl(QUrl(source_url(url))):
             raise RuntimeError("Impossibile aprire il browser")
         return True
 

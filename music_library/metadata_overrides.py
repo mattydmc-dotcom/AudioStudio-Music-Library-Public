@@ -1,6 +1,7 @@
 """Explicitly confirmed metadata, separate from extracted tags."""
 import json
 from uuid import UUID
+from hashlib import sha256
 from .metadata_proposals import FIELDS
 
 def apply(catalog, proposal, fields):
@@ -13,6 +14,10 @@ def apply(catalog, proposal, fields):
     elif provider == "musicbrainz":
         identifier = str(UUID(identifier))
         source_url = "https://musicbrainz.org/release/"+identifier
+    elif provider == "web":
+        from .web_search_provider import source_url as validate_url
+        source_url = validate_url(proposal.get("source_url"))
+        identifier = sha256(source_url.encode("utf-8")).hexdigest()
     else:
         raise ValueError("Fonte non supportata")
     chosen = set(fields)
@@ -36,6 +41,8 @@ def apply(catalog, proposal, fields):
             current = json.loads(previous[0]) if previous else row[field]
             if current != change["current"]:
                 raise ValueError("Metadati cambiati: ripetere il confronto")
+            if provider == "web" and (field not in WEB_FIELDS or not is_missing(current)):
+                raise ValueError("La ricerca web può completare solo dati mancanti")
             value = change["proposed"]
             if field == "year":
                 if type(value) is not int or not 1000 <= value <= 9999:
@@ -77,3 +84,35 @@ def reset(catalog, track_id, fields):
         for field in chosen:
             count += c.execute("DELETE FROM metadata_overrides WHERE track_id=? AND field=?", (track_id,field)).rowcount
         return {"reset":count}
+
+WEB_FIELDS = ("album", "label", "genre", "year")
+
+def is_missing(value):
+    return value is None or value == "" or (isinstance(value,str) and not value.strip())
+
+def web_missing(catalog, track_id):
+    row=effective(catalog,track_id)
+    with catalog.connect() as c:
+        cover=c.execute("SELECT cover FROM imported_details WHERE track_id=?",(track_id,)).fetchone()
+    return {"artist":row["artist"], "title":row["title"], "missing_cover":not (cover and cover[0]),
+            "missing":[field for field in WEB_FIELDS if is_missing(row.get(field))]}
+
+def apply_web_missing(catalog, track_id, changes, url):
+    """Explicit human confirmation; preserve every existing value and the original file."""
+    if not isinstance(changes,dict) or not changes or not set(changes)<=set(WEB_FIELDS):
+        raise ValueError("Seleziona dati mancanti validi")
+    row=effective(catalog,track_id)
+    proposal={"provider":"web", "external_id":"web", "source_url":url, "track_id":track_id, "changes":[]}
+    for field,value in changes.items():
+        if not is_missing(row.get(field)):
+            raise ValueError("Il campo "+field+" è già presente")
+        if field=="year":
+            if not isinstance(value,str) or not value.isascii() or not value.isdecimal() or len(value)!=4:
+                raise ValueError("Anno non valido")
+            value=int(value)
+        elif not isinstance(value,str):
+            raise ValueError("Valore non valido")
+        else:
+            value=value.strip()
+        proposal["changes"].append({"field":field,"current":row.get(field),"proposed":value})
+    return apply(catalog,proposal,list(changes))

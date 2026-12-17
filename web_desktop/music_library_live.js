@@ -253,7 +253,7 @@ function startMusicLibrary() {
                             if (request === generation) await refresh(selected);
                         };
                         command("Cerca metadati su Discogs",()=>discogsLookup(track.id));
-                        command("Cerca release sul web",()=>api.library_web_search(track.id,"web"));
+                        command("Ricerca metadati sul web",()=>webLookup(track.id));
                         command("Cerca su Beatport",()=>api.library_web_search(track.id,"beatport"));
                         command("Cerca su Traxsource",()=>api.library_web_search(track.id,"traxsource"));
                         command("Ripristina metadati online",()=>discogsReset(track.id));
@@ -429,6 +429,99 @@ function startMusicLibrary() {
         }catch(e){el("count").textContent=e.message;}
     }
     // Temporary modal using the existing settings entry; no changes to the approved layout.
+    // Independent web source. Results are suggestions, never written without confirmation.
+    async function webLookup(trackId){
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:var(--panel-bg,#20383e);color:var(--text-color,#edf4f5);border:1px solid #d4aa70;border-radius:8px;padding:24px;width:min(760px,88vw);max-height:85vh;overflow:auto";
+        const scheme=getComputedStyle(document.body).color;
+        dialog.style.color=scheme;
+        if(!document.body.style.colorScheme && matchMedia("(prefers-color-scheme: light)").matches && getComputedStyle(document.body).backgroundColor==="rgb(255, 255, 255)")dialog.style.background="#f3f5f4";
+        const h=document.createElement("h3");h.textContent="Ricerca metadati · Web";
+        const trackName=document.createElement("p");
+        const note=document.createElement("p");note.textContent="Confronta artista, titolo e versione del brano. I dati esistenti non vengono sostituiti.";
+        const status=document.createElement("p");status.setAttribute("role","status");
+        const buttons=document.createElement("div");buttons.className="actions";buttons.style.cssText="flex-wrap:wrap";
+        const results=document.createElement("div");
+        const apiInfo=document.createElement("p");apiInfo.textContent="Ricerca integrata facoltativa (Brave API): richiede una chiave personale e un account con carta, anche per usare i crediti gratuiti. Nessuna richiesta automatica: ogni ricerca integrata utilizza il credito della chiave.";
+        const token=document.createElement("input");token.type="password";token.autocomplete="off";token.placeholder="Chiave API Brave";token.setAttribute("aria-label","Chiave API Brave");
+        const inputSource=document.createElement("input");inputSource.type="url";inputSource.placeholder="https://… pagina della release";inputSource.setAttribute("aria-label","Indirizzo della fonte");inputSource.style.width="100%";
+        const fields=document.createElement("div");fields.style.cssText="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px";
+        const formStatus=document.createElement("p");formStatus.setAttribute("role","status");
+        const formTitle=document.createElement("h4");formTitle.textContent="Completa i dati mancanti";
+        const sourceLabel=document.createElement("label");sourceLabel.textContent="Fonte verificata";sourceLabel.append(inputSource);
+        const apiControls=document.createElement("div");apiControls.className="actions";apiControls.style.flexWrap="wrap";
+        let busy=false,saving=false,configured=false,remaining=0,localFields=[],missingCover=false;
+        function button(label, fn, parent, canRun=()=>true){
+            const b=document.createElement("button");b.textContent=label;b.enabledWhen=canRun;
+            b.onclick=async()=>{if(busy||!canRun())return;busy=true;render();try{await fn();}catch(e){if(dialog.open)status.textContent=e.message;}finally{busy=false;render();}};
+            parent.append(b);return b;
+        }
+        function render(){for(const b of dialog.querySelectorAll("button"))if(b.enabledWhen)b.disabled=busy||!b.enabledWhen();}
+        for(const [name,source] of [["Cerca nel browser","web"],["Beatport","beatport"],["Traxsource","traxsource"],["Bandcamp","bandcamp"],["Cerca copertine","covers"]]){
+            button(name,()=>api.library_web_search(trackId,source),buttons);
+        }
+        button("Associa immagine salvata",async()=>{const r=await api.library_web_cover(trackId);if(r.updated){missingCover=false;status.textContent="Copertina associata";await refresh(trackId);}},buttons,()=>missingCover);
+        async function readState(){
+            const s=await api.library_web_status();configured=s.configured;remaining=s.remaining;
+            if(dialog.open)status.textContent=configured?"Chiave impostata per questa sessione · "+remaining+" ricerche disponibili":"Ricerca nel browser pronta, senza chiave";
+            render();
+        }
+        button("Configura chiave",async()=>{if(!token.value.trim())throw Error("Inserisci la chiave API personale");try{await api.library_web_configure(token.value);}finally{token.value="";}await readState();},apiControls);
+        button("Disconnetti",async()=>{await api.library_web_configure("");results.replaceChildren();await readState();},apiControls,()=>configured);
+        button("Cerca nell'app",async()=>{
+            status.textContent="Ricerca web in corso…";results.replaceChildren();
+            try{
+                const response=await api.library_web_find(trackId);
+                if(!dialog.open)return;
+                remaining=response.remaining;
+                status.textContent=response.results.length+" risultati web · "+remaining+" tentativi disponibili";
+                for(const result of response.results){
+                    const item=document.createElement("div");item.style.cssText="border-top:1px solid #607c8070;padding:12px 0";
+                    const title=document.createElement("strong");title.textContent=result.title;
+                    const snippet=document.createElement("p");snippet.textContent=result.description;
+                    const url=document.createElement("div");url.textContent=result.url;url.style.cssText="overflow-wrap:anywhere;font-size:12px";
+                    item.append(title,snippet,url);
+                    const actions=document.createElement("div");actions.className="actions";
+                    button("Apri fonte",()=>api.library_web_open(result.url),actions);
+                    button("Usa come fonte",async()=>{inputSource.value=result.url;inputSource.focus();},actions,()=>localFields.length>0);
+                    item.append(actions);results.append(item);
+                }
+            }catch(e){const s=await api.library_web_status();remaining=s.remaining;throw e;}
+        },apiControls,()=>configured&&remaining>0);
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>{if(!saving)dialog.close();};
+        const confirm=button("Conferma dati mancanti",async()=>{
+            const changes=Object.fromEntries(localFields.map(([name,input])=>[name,input.value.trim()]).filter(([,value])=>value));
+            if(!Object.keys(changes).length){formStatus.textContent="Inserisci almeno un dato mancante";return;}
+            if(!inputSource.value.trim()){formStatus.textContent="Inserisci l'indirizzo della pagina verificata";return;}
+            saving=true;close.disabled=true;
+            try{
+                const response=await api.library_web_confirm(trackId,changes,inputSource.value.trim());
+                formStatus.textContent=response.updated+" campi completati";
+                if(dialog.open)dialog.close();
+                await refreshFilterOptions();await refresh(trackId);
+            }catch(e){formStatus.textContent=e.message;}
+            finally{saving=false;close.disabled=false;}
+        },document.createDocumentFragment(),()=>localFields.length>0);
+        dialog.append(h,trackName,note,buttons,apiInfo,token,apiControls,status,results,formTitle,fields,sourceLabel,formStatus,confirm,close);
+        dialog.addEventListener("cancel",e=>{if(saving)e.preventDefault();});
+        dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
+        document.body.append(dialog);dialog.showModal();
+        busy=true;render();
+        try{
+            const row=await api.library_web_missing(trackId);
+            if(!dialog.open)return;
+            trackName.textContent=[row.artist,row.title].filter(Boolean).join(" — ");missingCover=row.missing_cover;
+            const names={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"};
+            for(const field of row.missing){
+                const label=document.createElement("label");label.textContent=names[field];
+                const input=document.createElement("input");input.style.width="100%";input.maxLength=field==="year"?4:250;if(field==="year")input.inputMode="numeric";
+                label.append(input);fields.append(label);localFields.push([field,input]);
+            }
+            if(!localFields.length){formStatus.textContent="Release, etichetta, genere e anno sono già presenti.";inputSource.disabled=true;}
+            await readState();
+        }catch(e){status.textContent=e.message;}
+        finally{busy=false;render();}
+    }
     function discogsReset(trackId){
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px;max-width:85vw";
@@ -641,6 +734,7 @@ function startMusicLibrary() {
         action("Verifica connessione",()=>api.discogs_verify(),()=>state.configured);
         action("Ripristina credenziali",()=>api.discogs_restore(),()=>state.remembered&&!state.configured);
         action("Disconnetti",()=>api.discogs_disconnect(),()=>state.configured||state.remembered);
+        const webButton=document.createElement("button");webButton.textContent="Ricerca web (1 brano)";webButton.disabled=ids.length!==1;webButton.title="Seleziona un brano per provare la nuova fonte";webButton.onclick=()=>{dialog.close();webLookup(ids[0]);};
         const recover=action("Recupera metadati ("+ids.length+")",async()=>{
             dialog.close();
             try{await discogsRecover(ids);}catch(e){alert("Recupero Discogs non riuscito: "+e.message);}
@@ -675,7 +769,7 @@ function startMusicLibrary() {
         pause.onclick=()=>changeAuto(!enrichmentState?.paused,null);
         retry.onclick=()=>changeAuto(null,null,true);
         autoControls.append(online,verifyMB,pause,retry);
-        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,autoControls,verifyStatus,close);
+        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,webButton,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,autoControls,verifyStatus,close);
         dialog.style.maxHeight="85vh";dialog.style.overflow="auto";
         if(enrichmentState)renderEnrichment(enrichmentState);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
