@@ -38,6 +38,12 @@ class DesktopBridge:
     def library_enrichment_status(self):
         return self._enrichment().snapshot()
 
+    def library_scan_start(self):
+        return self._enrichment().scan_start()
+
+    def library_scan_status(self):
+        return self._enrichment().scan_status()
+
     def library_enrichment_verify(self, source="musicbrainz"):
         return self._enrichment().verify_online(source)
 
@@ -409,3 +415,4 @@ class DesktopBridge:
             return {"ok": False, "error": str(exc)}
     def pick_folder(self):
         return QFileDialog.getExistingDirectory(self._window, "Seleziona cartella") or None
+

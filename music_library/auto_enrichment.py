@@ -23,6 +23,14 @@ STAGES = {
     "itunes": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.year IS NULL))",
 }
 
+# Count complete tracks against the effective catalog, including user corrections.
+MISSING = "(" + " OR ".join([STAGES["cover"], STAGES["audio"],
+    *("TRIM(COALESCE(t."+field+",''))=''" for field in ("artist","title","album","label","genre")),
+    "t.year IS NULL"]) + ")"
+PREFERRED = (" LEFT JOIN locations l ON l.id=(SELECT id FROM locations "
+             "WHERE track_id=t.id AND available=1 ORDER BY id LIMIT 1)")
+SCAN_STAGES = ("cover", "audio", "musicbrainz", "coverart", "itunes")
+
 class AutoEnrichment:
     def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None, web_session=None):
         self.catalog, self.cache_dir = catalog, Path(cache_dir)
@@ -33,6 +41,8 @@ class AutoEnrichment:
         self.web_session=web_session or WebSearchSession()
         self._stop, self._wake = Event(), Event()
         self._lock = Lock()
+        self._scan_lock = Lock()
+        self._scan = None
         self._current, self._revision, self._error = None, 0, ""
         self._net_retry = 0
         self._network_failures = 0
@@ -49,6 +59,8 @@ class AutoEnrichment:
                 track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
                 digest TEXT NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL,
                 PRIMARY KEY(track_id,digest,stage))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS enrichment_scan_targets(
+                track_id TEXT PRIMARY KEY, digest TEXT NOT NULL)""")
             c.execute("""CREATE TABLE IF NOT EXISTS enrichment_settings(
                 id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL, online INTEGER NOT NULL)""")
             if "itunes" not in {row[1] for row in c.execute("PRAGMA table_info(enrichment_settings)")}:
@@ -92,6 +104,103 @@ class AutoEnrichment:
                 self._mb_cache.clear()
         self._wake.set()
         return self.snapshot()
+
+    def _scan_stages(self, settings):
+        return [stage for stage in SCAN_STAGES if
+                (stage!="audio" or self.ffmpeg and self.ffprobe) and
+                (stage!="musicbrainz" or settings["online"]) and
+                (stage!="itunes" or settings["itunes"]) and
+                (stage!="coverart" or settings["coverart"])]
+
+    def _scan_totals(self, c):
+        row=c.execute("SELECT COUNT(*) AS total, COALESCE(SUM("+MISSING+"),0) AS incomplete,"
+                      " COALESCE(SUM("+MISSING+" AND l.digest IS NULL),0) AS unavailable"
+                      +BASE+PREFERRED).fetchone()
+        return {"total":row["total"], "skipped":row["total"]-row["incomplete"],
+                "targets":row["incomplete"]-row["unavailable"], "unavailable":row["unavailable"]}
+
+    def scan_start(self):
+        """Retry only missing fields, through the existing single completion worker."""
+        with self._scan_lock:
+            if self._scan is not None and self._scan.get("active"):
+                existing=self._scan_status_locked()
+                if existing["active"]:
+                    return existing
+            stages=self._scan_stages(self.settings())
+            with self.catalog.connect() as c:
+                c.execute("BEGIN IMMEDIATE")
+                totals=self._scan_totals(c)
+                c.execute("DELETE FROM enrichment_scan_targets")
+                c.execute("INSERT INTO enrichment_scan_targets SELECT t.id,l.digest"+
+                          BASE+PREFERRED+" WHERE l.digest IS NOT NULL AND "+MISSING)
+                for stage in stages:
+                    # Only retry this stage if its field(s) are currently missing.
+                    c.execute("DELETE FROM enrichment_attempts WHERE stage=? AND EXISTS ("
+                              "SELECT 1"+BASE+PREFERRED+
+                              " JOIN enrichment_scan_targets q ON q.track_id=t.id AND q.digest=l.digest"
+                              " WHERE t.id=enrichment_attempts.track_id AND l.digest=enrichment_attempts.digest AND "+
+                              STAGES[stage]+")",(stage,))
+                c.execute("UPDATE enrichment_settings SET paused=0 WHERE id=1")
+            with self._lock:
+                self._net_retry=self._itunes_retry=self._coverart_retry=0
+                self._error=self._itunes_error=self._coverart_error=self._track_error=""
+                self._mb_cache.clear()
+            self._scan={**totals,"active":True}
+            self._wake.set()
+            return self._scan_status_locked()
+
+    def scan_status(self):
+        with self._scan_lock:
+            return self._scan_status_locked()
+
+    def _scan_status_locked(self):
+        settings=self.settings()
+        stages=self._scan_stages(settings)
+        if self._scan is None:
+            with self.catalog.connect() as c:
+                totals=self._scan_totals(c)
+            return {**totals,"started":False,"active":False,"paused":settings["paused"],
+                    "stages":stages,"pending":0,"completed":0,"unresolved":0,"changed":0,"errors":0,"review":[]}
+        if self._scan["active"]:
+            # A stage is pending only if enabled, still missing, and not attempted
+            # for this exact file. Network backoff is pending, not a finished task.
+            predicates=[]
+            for stage in stages:
+                predicates.append("("+STAGES[stage]+" AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e "
+                                  "WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='"+stage+"'))")
+            pending="("+" OR ".join(predicates)+")" if predicates else "0"
+            with self.catalog.connect() as c:
+                row=c.execute("SELECT COUNT(*) AS present,"
+                              " COALESCE(SUM(NOT "+MISSING+"),0) AS complete,"
+                              " COALESCE(SUM("+pending+"),0) AS pending,"
+                              " COALESCE(SUM("+MISSING+" AND EXISTS (SELECT 1 FROM enrichment_attempts e "
+                              "WHERE e.track_id=t.id AND e.digest=l.digest AND e.outcome='error'"
+                              " AND e.stage IN ("+",".join("'"+stage+"'" for stage in stages)+"))),0) AS errors"
+                              +BASE+PREFERRED+
+                              " JOIN enrichment_scan_targets q ON q.track_id=t.id AND q.digest=l.digest").fetchone()
+                missing_fields={"artist":"t.artist","title":"t.title","album":"t.album","label":"t.label",
+                                "genre":"t.genre","year":"t.year","cover":"d.cover",
+                                "bpm":SORTS["bpm"],"key":FILTERS["key"]}
+                review=c.execute("SELECT t.id,t.artist,t.title,"+
+                                 ",".join(expr+" AS missing_"+field for field,expr in missing_fields.items())
+                                 +BASE+PREFERRED+
+                                 " JOIN enrichment_scan_targets q ON q.track_id=t.id AND q.digest=l.digest"
+                                 " WHERE "+MISSING+" AND NOT "+pending+" ORDER BY t.artist,t.title LIMIT 25").fetchall()
+                review=[{"id":r["id"],"artist":r["artist"],"title":r["title"],
+                         "missing":[field for field in missing_fields if is_missing(r["missing_"+field])]} for r in review]
+            count=self._scan["targets"]
+            self._scan.update(completed=row["complete"],pending=row["pending"],
+                              unresolved=row["present"]-row["complete"]-row["pending"],
+                              changed=count-row["present"],errors=row["errors"],
+                              active=bool(row["pending"]),review=review)
+        with self._lock:
+            current=self._current
+            retry=max(0,int(max(self._net_retry if settings["online"] else 0,
+                                self._itunes_retry if settings["itunes"] else 0,
+                                self._coverart_retry if settings["coverart"] else 0)-time.monotonic()+.999))
+        return {**self._scan,"started":True,"paused":settings["paused"],"stages":stages,
+                "current":current if self._scan["active"] else None,
+                "retry_seconds":retry if self._scan["active"] else 0}
 
     def _active(self, stage):
         settings = self.settings()
@@ -406,3 +515,4 @@ class AutoEnrichment:
         self.stop()
         if self._thread:
             self._thread.join(timeout=3)
+
