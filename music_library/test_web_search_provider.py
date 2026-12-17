@@ -180,20 +180,20 @@ class WebSearchTests(unittest.TestCase):
 
     def test_label_suggestions_require_batch_opt_in(self):
         data={"organic_results":[
-            {"title":"Track (Extended Mix) by Artist","link":"https://www.beatport.com/track/track/1","rich_snippet":{"top":{"extensions":["Label: Example Records"]}}},
-            {"title":"Track (Extended Mix) by Artist","link":"https://www.beatstats.com/track/track/1","snippet":"Label. Example Records. BPM 128"}]}
+            {"title":"Track (Extended Mix) by Artist","link":"https://www.beatport.com/track/track/1","snippet":"Release: Target EP · Genre: Trance","rich_snippet":{"top":{"extensions":["Label: Example Records"]}}},
+            {"title":"Track (Extended Mix) by Artist","link":"https://www.traxsource.com/track/track/1","snippet":"Album: Target EP · Label. Example Records. BPM 128"}]}
         session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps(data).encode()))
         session.configure("test","serpapi")
         session.background_start(1)
-        self.assertTrue(session.background_search("one","Artist","Track (Extended Mix)"))
-        self.assertIsNone(session.automatic_label("one","Artist","Track (Extended Mix)",""))
+        self.assertTrue(session.background_search("one","Artist","Track (Extended Mix)","Target EP"))
+        self.assertIsNone(session.automatic_label("one","Artist","Track (Extended Mix)","Target EP"))
         session.background_start(1,auto_label=True)
-        self.assertIsNone(session.automatic_label("one","Artist","Track (Extended Mix)",""))
-        self.assertTrue(session.background_search("two","Artist","Track (Extended Mix)"))
-        self.assertEqual(session.automatic_label("two","Artist","Track (Extended Mix)","")["label"],"Example Records")
+        self.assertIsNone(session.automatic_label("one","Artist","Track (Extended Mix)","Target EP"))
+        self.assertTrue(session.background_search("two","Artist","Track (Extended Mix)","Target EP"))
+        self.assertEqual(session.automatic_label("two","Artist","Track (Extended Mix)","Target EP")["label"],"Example Records")
         session.mark_label_applied("two","Example Records")
         self.assertEqual(session.status()["auto_label_count"],1)
-        self.assertIsNone(session.automatic_label("two","Artist","Track (Extended Mix)",""))
+        self.assertIsNone(session.automatic_label("two","Artist","Track (Extended Mix)","Target EP"))
         self.assertEqual(session.pending("two","Artist","Track (Extended Mix)")["auto_applied"],"Example Records")
 
 

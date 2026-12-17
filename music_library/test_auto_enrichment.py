@@ -224,9 +224,25 @@ class AutoEnrichmentTests(unittest.TestCase):
     def test_web_auto_label_only_missing_and_with_explicit_opt_in(self,analyze,cover):
         from .web_search_provider import WebSearchSession
         import json
-        self.auto.web_session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps({"organic_results":[
-            {"title":"Track by Artist [Example Records]","link":"https://www.beatport.com/track/track/1"},
-            {"title":"Track by Artist","link":"https://www.beatstats.com/track/track/1","snippet":"Label: Example Records · BPM 128"}]}).encode()))
+        with self.catalog.connect() as c:
+            c.execute("UPDATE tracks SET album=? WHERE id=?", ("Target EP", self.track))
+        independent = {"title":"Track by Artist","link":"https://www.traxsource.com/track/1",
+                       "snippet":"Album: Target EP · Label: Example Records"}
+        mirror = dict(independent, link="https://www.beatstats.com/track/track/1")
+        primary = {"title":"Track by Artist [Example Records]","link":"https://www.beatport.com/track/track/1",
+                   "snippet":"Release: Target EP · Genre: Trance"}
+        entries = [mirror, primary]
+        self.auto.web_session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps({"organic_results":entries}).encode()))
+        self.auto.web_session.configure("mirror-key","serpapi")
+        self.auto.web_session.background_start(1,auto_label=True)
+        self.assertTrue(self.auto.run_once())
+        self.assertFalse(effective(self.catalog,self.track)["label"])
+        self.assertEqual(self.auto.web_session.status()["auto_label_count"],0)
+        entries.append(independent)
+        self.auto.web_session.configure("review-key","serpapi")
+        self.auto.web_session.background_start(1,auto_label=False)
+        self.assertTrue(self.auto.run_once())
+        self.assertFalse(effective(self.catalog,self.track)["label"])
         self.auto.web_session.configure("test","serpapi")
         self.auto.web_session.background_start(1,auto_label=True)
         self.assertTrue(self.auto.run_once())
@@ -235,7 +251,7 @@ class AutoEnrichmentTests(unittest.TestCase):
         with self.catalog.connect() as c:
             rows=c.execute("SELECT field,provider,source_url FROM metadata_overrides WHERE track_id=?",(self.track,)).fetchall()
             self.assertEqual([tuple(row) for row in rows],[("label","web","https://www.beatport.com/track/track/1")])
-        self.assertFalse(self.auto.web_session.automatic_label(self.track,"Artist","Track",""))
+        self.assertFalse(self.auto.web_session.automatic_label(self.track,"Artist","Track","Target EP"))
         # Start a new session: known label remains untouched and is not counted again.
         self.auto.web_session.configure("new-key","serpapi")
         self.auto.web_session.background_start(1,auto_label=True)

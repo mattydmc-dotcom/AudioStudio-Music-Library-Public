@@ -18,9 +18,33 @@ class WebLabelTests(unittest.TestCase):
                 found,labels=suggest_labels(entries,artist,title)
                 self.assertEqual(len(labels),1)
                 self.assertEqual(labels[0]["label"],label)
-                self.assertEqual(labels[0]["exact_count"],2)
-                self.assertTrue(labels[0]["auto_eligible"])
+                self.assertEqual(labels[0]["exact_count"],1)
+                self.assertFalse(labels[0]["auto_eligible"])
+                self.assertEqual(len(labels[0]["sources"]),2)
                 self.assertEqual(found[0]["suggested_label"],label)
+
+    def test_distinct_catalogs_require_explicit_same_release(self):
+        heading = "Track (Extended Mix) by Artist"
+        one = result(heading + " [Example Records]", "Release: Target EP · Genre: Trance")
+        two = result(heading, "Album: Target EP · Label: Example Records", "traxsource.com")
+        mirror = result(heading, "Release: Target EP · Label: Example Records", "beatstats.com")
+        def proposal(entries, album):
+            return suggest_labels(entries, "Artist", "Track (Extended Mix)", album)[1][0]
+        self.assertFalse(proposal([one, mirror], "Target EP")["auto_eligible"])
+        eligible = proposal([mirror, one, two], "Target EP")
+        self.assertTrue(eligible["auto_eligible"])
+        self.assertEqual((eligible["exact_count"], eligible["release_count"]), (2, 2))
+        self.assertEqual(eligible["sources"][0]["domain"], "beatport.com")
+        for album in ("", "Track"):
+            self.assertFalse(proposal([one, two], album)["auto_eligible"])
+        for desc in ("Album: Target EP Anniversary · Label: Example Records",
+                     "From Target EP; Release: Winter Compilation · Label: Example Records",
+                     "Album: Target EP · Release: Winter Compilation · Label: Example Records",
+                     "Target EP in our top tracks; Label: Example Records"):
+            with self.subTest(desc=desc):
+                self.assertFalse(proposal([one, dict(two, description=desc)], "Target EP")["auto_eligible"])
+        wrong_mix = dict(two, title="Track (Radio Edit) by Artist")
+        self.assertFalse(proposal([one, wrong_mix], "Target EP")["auto_eligible"])
 
     def test_mismatch_and_untrusted_result(self):
         entries=[result("Track (Radio Edit) by Artist","Label: Incorrect Records"),

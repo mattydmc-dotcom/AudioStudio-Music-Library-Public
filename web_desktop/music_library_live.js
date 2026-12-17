@@ -566,7 +566,7 @@ function startMusicLibrary() {
         const token=document.createElement("input");token.type="password";token.placeholder="Chiave API personale";token.autocomplete="off";token.setAttribute("aria-label","Chiave API");
         const autoLabel=document.createElement("input");autoLabel.type="checkbox";
         const autoLabelRow=document.createElement("p");const autoLabelText=document.createElement("label");
-        autoLabelText.append(autoLabel,document.createTextNode(" Completa automaticamente l’etichetta mancante quando almeno due siti concordano e artista, titolo e versione corrispondono"));
+        autoLabelText.append(autoLabel,document.createTextNode(" Completa automaticamente l’etichetta mancante solo quando due fonti distinte concordano su etichetta, brano e release"));
         autoLabelRow.append(autoLabelText);
         const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
         const status=document.createElement("p");status.setAttribute("role","status");

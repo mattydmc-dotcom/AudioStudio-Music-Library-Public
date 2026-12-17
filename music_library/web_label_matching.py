@@ -4,11 +4,23 @@ from urllib.parse import urlsplit
 from .metadata_matching import normalize,split_title
 
 DOMAINS=("beatport.com","traxsource.com","bandcamp.com","junodownload.com","beatstats.com")
+# BeatStats publishes rankings of Beatport's underlying track and label data.
+# https://www.beatstats.com/contact/home/list
+PROVENANCE = {"beatstats.com": "beatport.com"}
 JOIN_WORDS={"and","feat","ft","featuring","vs","with"}
 # Explicit separators or recognised next metadata field; never infer a label from a genre.
 END_FIELD=re.compile(r"\s*(?:[|·•;]|\.{2,}|…|\.\s+)|\s+(?=(?:Release Date|Released|Data di uscita|Data di pubblicazione|Genere|Catalog(?:ue)?|Genre|BPM|Key|Duration|Time|Preview|Buy|Chart Stats|Track profile|Read more|Add to)\b)",re.I)
 # The glued form "LabelJOOF AURA" occurs in indexed track profiles; use a separate case-safe check.
 GLUED=re.compile(r"\bLabel(?=[A-Z])")
+RELEASE_FIELD = re.compile(r"(?:^|[|·•;]\s*)(?:album|release)\s*[:：]\s*", re.I)
+RELEASE_END = re.compile(r"\s*[|·•;…]|\.{2,}|\s+(?=(?:label|etichetta|catalog(?:ue)?|genre|released|release date)\s*[:：])",re.I)
+
+def matching_release(description, album_name, base):
+    if not album_name or album_name == base or album_name in {"unknown", "unknown album", "album sconosciuto"}:
+        return False
+    named = {normalize(RELEASE_END.split(description[m.end():], maxsplit=1)[0])
+             for m in RELEASE_FIELD.finditer(description)}
+    return named == {album_name}
 
 def domain_for(url):
     try:
@@ -79,7 +91,7 @@ def explicit_labels(item,domain):
     return list(unique.values())
 
 def suggest_labels(results,artist,title,album=""):
-    """Return enriched results and label candidates; auto eligibility requires two agreeing domains."""
+    """Return enriched results and label candidates; auto eligibility requires two catalog origins that name the local release."""
     base,version=split_title(title)
     artist_words=set(normalize(artist).split())-JOIN_WORDS
     album_name=normalize(album)
@@ -90,7 +102,8 @@ def suggest_labels(results,artist,title,album=""):
         result=dict(item)
         domain=domain_for(result.get("url",""))
         heading=normalize(result.get("title"))
-        details=normalize(result.get("description"))
+        description=str(result.get("description") or "")
+        details=normalize(description)
         combined=heading+" "+details
         title_ok=phrase(base,heading)
         artist_ok=bool(artist_words and artist_words<=set(combined.split()))
@@ -114,17 +127,23 @@ def suggest_labels(results,artist,title,album=""):
                 result["suggested_label"]=label
                 result["label_match"]="exact" if strong else "review"
                 key=normalize(label)
-                group=grouped.setdefault(key,{"label":label,"sources":[],"domains":set(),"exact_domains":set()})
+                origin=PROVENANCE.get(domain,domain)
+                release_match=bool(strong and domain==origin and matching_release(description,album_name,base))
+                group=grouped.setdefault(key,{"label":label,"sources":[],"domains":set(),
+                                              "exact_origins":set(),"release_origins":set()})
                 group["domains"].add(domain)
-                if strong:group["exact_domains"].add(domain)
-                group["sources"].append({"url":result["url"],"domain":domain,"exact":strong})
+                if strong:group["exact_origins"].add(origin)
+                if release_match:group["release_origins"].add(origin)
+                group["sources"].append({"url":result["url"],"domain":domain,"exact":strong,
+                                         "release_match":release_match})
         output.append(result)
     proposals=[]
     for group in grouped.values():
-        sources=sorted(group["sources"],key=lambda x:not x["exact"])
+        sources=sorted(group["sources"],key=lambda x:(not x["release_match"],not x["exact"]))
         proposals.append({"label":group["label"],"sources":sources,"domain_count":len(group["domains"]),
-                          "exact_count":len(group["exact_domains"]),"auto_eligible":False})
+                          "exact_count":len(group["exact_origins"]),"release_count":len(group["release_origins"]),
+                          "auto_eligible":False})
     proposals.sort(key=lambda x:(-x["exact_count"],-x["domain_count"]))
-    if not ambiguous and len(proposals)==1 and proposals[0]["exact_count"]>=2:
+    if not ambiguous and len(proposals)==1 and proposals[0]["release_count"]>=2:
         proposals[0]["auto_eligible"]=True
     return output,proposals
