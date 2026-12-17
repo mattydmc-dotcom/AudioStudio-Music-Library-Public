@@ -9,7 +9,7 @@ Anteprima indipendente del catalogo musicale desktop AudioStudio per Windows. Il
 
 ## Preparazione portable personale (Windows 10/11 x64)
 
-Scaricare il sorgente ZIP, estrarlo in una cartella scrivibile e avviare `Prepara-Portable.cmd`. La prima preparazione richiede Internet per scaricare Python da NuGet, i pacchetti da PyPI e il motore FFmpeg dal progetto upstream. Non richiede installazione di sistema o privilegi amministrativi. Non aggira criteri aziendali di esecuzione o di rete: se il PC li blocca, interrompere la preparazione.
+Scaricare il sorgente ZIP, estrarlo in una cartella scrivibile e avviare `Prepara-Portable.cmd`. La prima preparazione richiede Internet per scaricare Python da NuGet, i pacchetti da PyPI e il motore FFmpeg dal progetto upstream. Il preparatore individua un archivio datato Windows x64 LGPL condiviso dal repository upstream FFmpeg-Builds e, se necessario, usa la release latest con la stessa variante. Verifica sempre l'hash SHA-256 pubblicato e la configurazione dei motori. Non richiede installazione di sistema o privilegi amministrativi. Non aggira criteri aziendali di esecuzione o di rete: se il PC li blocca, interrompere la preparazione.
 
 Il preparatore crea localmente `AudioStudioMusicLibrary/AudioStudioMusicLibrary.exe` e `AudioStudio-Music-Library-Portable.zip`, dopo i test di catalogo, avvio, estrazione e motori audio. L'applicazione è utilizzabile offline dopo la preparazione (i servizi di metadati online richiedono connessione). La cartella `.portable-build` contiene soltanto l'ambiente temporaneo di compilazione e può essere rimossa dopo il successo. Per preservare i dati, il preparatore non sovrascrive una cartella portable esistente.
 

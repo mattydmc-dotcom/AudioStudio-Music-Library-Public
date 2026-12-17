@@ -2,12 +2,14 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
+from urllib.error import HTTPError, URLError
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,21 +24,89 @@ def run(*args, **kwargs):
 def py(*args):
     run(sys.executable, *args)
 
-def engine_bundle(bundle, work):
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "AudioStudioMusicLibrary-builder"}
+# The upstream moved from BtbN/FFmpeg-Builds to its own organization.
+UPSTREAM = "FFmpeg-Builds/FFmpeg-Builds"
+API = "https://api.github.com/repos/" + UPSTREAM
+DATED_TAG = re.compile(r"autobuild-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}")
+DATED_ASSET = re.compile(r"ffmpeg-N-\d+-g[0-9a-f]{7,40}-win64-lgpl-shared\.zip")
+LATEST_ASSET = "ffmpeg-master-latest-win64-lgpl-shared.zip"
+
+def api_json(path):
+    headers = {"Accept": "application/vnd.github+json",
+               "User-Agent": "AudioStudioMusicLibrary-builder", "X-GitHub-Api-Version": "2022-11-28"}
     token = os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest", headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as response:
-        release = json.load(response)
-    assets = [a for a in release["assets"] if a["name"] == "ffmpeg-master-latest-win64-lgpl-shared.zip"]
-    if len(assets) != 1:
-        raise RuntimeError("FFmpeg asset not available")
-    asset = assets[0]
-    digest = asset.get("digest", "")
-    if not digest.startswith("sha256:") or len(digest) != 71:
-        raise RuntimeError("FFmpeg asset digest unavailable")
+    req = urllib.request.Request(API + path, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise RuntimeError(f"GitHub FFmpeg: HTTP {exc.code}. Verificare connessione e limite richieste.") from None
+    except (URLError, TimeoutError, ValueError):
+        raise RuntimeError("GitHub FFmpeg: risposta non disponibile o non valida.") from None
+
+def matching_engine_asset(assets, tag):
+    if not isinstance(assets, list):
+        return None
+    matches = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = asset.get("name")
+        if not isinstance(name, str):
+            continue
+        expected = name == LATEST_ASSET if tag == "latest" else bool(DATED_ASSET.fullmatch(name))
+        digest = asset.get("digest")
+        if expected and asset.get("state") == "uploaded" and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            matches.append(asset)
+    if len(matches) != 1:
+        return None
+    return {**matches[0], "release_tag": tag,
+            "browser_download_url": "https://github.com/" + UPSTREAM + "/releases/download/" + tag + "/" + matches[0]["name"]}
+
+def resolve_engine_asset(get_json=api_json):
+    """Prefer a dated build, not the rolling alias that can temporarily lack files."""
+    def from_release(release):
+        if not isinstance(release, dict) or release.get("draft"):
+            return None
+        tag = release.get("tag_name")
+        if not isinstance(tag, str) or not (tag == "latest" or DATED_TAG.fullmatch(tag)):
+            return None
+        asset = matching_engine_asset(release.get("assets"), tag)
+        if asset:
+            return asset
+        # Release responses may omit assets; inspect the full paginated asset endpoint.
+        identifier = release.get("id")
+        if type(identifier) is not int or identifier <= 0:
+            return None
+        entries = []
+        for page in range(1, 4):
+            chunk = get_json(f"/releases/{identifier}/assets?per_page=100&page={page}")
+            if not isinstance(chunk, list):
+                break
+            entries.extend(chunk)
+            if len(chunk) < 100:
+                return matching_engine_asset(entries, tag)
+        return None
+
+    releases = get_json("/releases?per_page=6")
+    if isinstance(releases, list):
+        for release in releases[:6]:
+            if isinstance(release, dict) and isinstance(release.get("tag_name"), str) and DATED_TAG.fullmatch(release["tag_name"]):
+                asset = from_release(release)
+                if asset:
+                    return asset
+    asset = from_release(get_json("/releases/tags/latest"))
+    if asset:
+        return asset
+    raise RuntimeError("FFmpeg: nessun archivio Windows x64 LGPL condiviso con SHA-256 verificabile nelle release recenti.")
+
+def engine_bundle(bundle, work, asset):
+    digest = asset["digest"]
+    print("Download FFmpeg:", asset["release_tag"], asset["name"], flush=True)
     archive = work / "engine.zip"
     # Never send authorization headers to the redirected binary download.
     with urllib.request.urlopen(asset["browser_download_url"], timeout=180) as src, archive.open("wb") as dst:
@@ -86,6 +156,9 @@ def main():
         work = Path(tmp)
         py("-m", "unittest", "discover", "-s", "music_library", "-t", ".", "-v")
         py("-m", "unittest", "test_public_entry", "-v")
+        print("Ricerca motore FFmpeg Windows x64 LGPL...", flush=True)
+        asset = resolve_engine_asset()
+        print("Motore individuato:", asset["release_tag"], asset["name"], flush=True)
         py("-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
            "--name", "AudioStudioMusicLibrary", "--paths", str(ROOT), "--paths", str(ROOT / "web_desktop"),
            "--collect-submodules", "music_library", "--distpath", str(work / "dist"),
@@ -95,7 +168,7 @@ def main():
            "--add-data", str(ROOT / "web_desktop" / "assets") + ";web_desktop/assets", str(ROOT / "web_desktop" / "qt_desktop.py"))
         bundle = work / "dist" / "AudioStudioMusicLibrary"
         (bundle / "portable.flag").touch()
-        wav = engine_bundle(bundle, work)
+        wav = engine_bundle(bundle, work, asset)
         py(str(ROOT / "scripts" / "prune_portable_qt.py"), str(bundle), str(work / "qt-exclusions.json"))
         smoke(bundle, work / "ready.txt")
         audit = work / "audit"
