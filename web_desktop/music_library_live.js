@@ -566,11 +566,11 @@ function startMusicLibrary() {
         },apiControls,()=>configured&&remaining>0);
         const autoLabel=document.createElement("input");autoLabel.type="checkbox";
         const autoLabelOption=document.createElement("label");
-        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Salva automaticamente solo l’etichetta mancante quando le fonti della release concordano"));
+        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Con l’AI, salva automaticamente i metadati mancanti verificati da fonti concordanti"));
         function showAICompletion(report){
             renderAITrial(aiOutput,report);
             for(const saved of report.saved||[]){
-                const p=document.createElement("p");p.textContent="Salvata: "+saved.value;aiOutput.append(p);
+                const p=document.createElement("p");p.textContent="Salvato automaticamente: "+({album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"}[saved.field]||saved.field)+" · "+saved.value;aiOutput.append(p);
             }
             const choices=document.createElement("div");
             const selected=[];

@@ -69,11 +69,18 @@ class AICompletion:
                         if p["field"] in fields
                         and (p.get("corroborated") is True if p["field"] == "label"
                              else len(set(p.get("domains", []))) >= 2
-                             and p.get("support_count", 0) >= 2)
+                             and p.get("support_count", 0) >= 2
+                             and bool(p.get("exact_domains")))
                         and not any(c["field"] == p["field"] for c in report["conflicts"])]
                 if safe:
                     self._apply(track_id, row, safe)
                     saved = safe
+                    # The expected identity must include our own successful album write,
+                    # but must not adopt unrelated concurrent edits from the catalog.
+                    row = dict(row)
+                    for p in safe:
+                        if p["field"] == "album":
+                            row["album"] = p["value"]
                     report["proposals"] = [p for p in report["proposals"] if p not in safe]
             # Source links and candidate values never come back from the UI.
             # Only IDs stored in the backend for this exact review can be applied.

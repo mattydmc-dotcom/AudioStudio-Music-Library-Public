@@ -157,3 +157,10 @@ class LocalAITrialTests(unittest.TestCase):
             self.assertTrue(report["read_only"])
             self.assertIn("seconds",report)
 
+
+    def test_track_page_with_wrong_mix_only_in_snippet_is_excluded(self):
+        results=[{"title":"Dutch Force - Another Day Another Riff",
+                  "description":"Radio Edit. Genre: Trance. Release Date: 2025-01-01",
+                  "url":"https://www.beatport.com/track/another-day-another-riff/123"}]
+        context,sources=prepare_review(self.local,results,["year","genre"],False)
+        self.assertEqual(prepare_candidates(context,sources),[])

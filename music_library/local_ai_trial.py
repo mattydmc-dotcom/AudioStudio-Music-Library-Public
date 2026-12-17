@@ -89,6 +89,12 @@ def source_matches(context,source):
     qualifiers=heading.replace(base,"",1)
     if version and not phrase(version,heading) and VERSION_MARKER.search(qualifiers):
         return False
+    # Track pages can expose their mix only in the snippet. Exclude an
+    # explicitly different mix; release pages may list several versions.
+    release_page=any(part in urlsplit(source["url"]).path.lower() for part in RELEASE_PATHS)
+    if version and not release_page and not phrase(version,combined):
+        if VERSION_MARKER.search(normalize(source["snippet"]+" "+source["rich"])):
+            return False
     return True
 
 def validate_review(raw,context,sources):
@@ -196,12 +202,20 @@ def prepare_candidates(context,sources):
         key=(field,source["url"] if field=="cover" else normalize(value))
         c=by_key.setdefault(key,{"id":len(by_key)+1,"field":field,"value":value,
             "evidence":evidence,"url":source["url"],"source_title":source["title"],
-            "domains":[],"support_count":0,"support_urls":[]})
+            "domains":[],"support_count":0,"support_urls":[],"exact_domains":[]})
         if source["url"] not in c["support_urls"]:
             c["support_urls"].append(source["url"])
             c["support_count"]+=1
         domain=domain_for(source["url"])
         if domain and domain not in c["domains"]:c["domains"].append(domain)
+        base,version=split_title(context["title"])
+        heading=normalize(source["title"])
+        combined=normalize(source["title"]+" "+source["snippet"]+" "+source["rich"])
+        artist_words=set(normalize(context["artist"]).split())-JOIN_WORDS
+        exact=bool(artist_words and artist_words<=set(heading.split()) and phrase(base,heading)
+                   and (phrase(version,combined) if version else not VERSION_MARKER.search(heading.replace(base,"",1))))
+        if exact and domain in PRIMARY_DOMAINS and domain not in c["exact_domains"]:
+            c["exact_domains"].append(domain)
 
     matched=[source for source in sources if domain_for(source["url"]) and source_matches(context,source)]
     if "label" in context["missing"]:

@@ -128,3 +128,38 @@ class AICompletionTests(unittest.TestCase):
             urls = dict(c.execute("SELECT field,source_url FROM metadata_overrides"))
         self.assertEqual(urls["genre"],self.results[-1]["url"])
         self.assertEqual(urls["label"],self.results[0]["url"])
+
+    def test_auto_album_and_year_then_confirm_remaining_genre(self):
+        self.results.append({"title":"Dutch Force - Another Day Another Riff",
+                             "description":"Another Day Another Riff (Extended Mix). Release Date: 2026-12-11. Genre: Trance",
+                             "url":"https://www.traxsource.com/title/1234/another-day-another-riff"})
+        report = self.service.find(self.track,True)
+        self.assertEqual({p["field"] for p in report["saved"]},{"label","album","year"})
+        self.assertEqual([p["field"] for p in report["proposals"]],["genre"])
+        self.assertEqual(effective(self.catalog,self.track)["album"],"Another Day Another Riff")
+        self.assertEqual(effective(self.catalog,self.track)["year"],2026)
+        self.assertEqual(self.service.confirm(self.track,report["review_id"],
+                         [report["proposals"][0]["id"]]),{"updated":1})
+        self.assertEqual(effective(self.catalog,self.track)["genre"],"Trance")
+
+    def test_multiple_release_pages_without_matching_mix_do_not_auto_save(self):
+        self.results.append({"title":"Dutch Force - Another Day Another Riff",
+                             "description":"Release Date: 2026-12-11",
+                             "url":"https://www.traxsource.com/title/1234/another-day-another-riff"})
+        report = self.service.find(self.track,True)
+        self.assertEqual({p["field"] for p in report["saved"]},{"label"})
+        self.assertEqual({p["field"] for p in report["proposals"]},{"album","year"})
+
+    def test_conflicting_year_remains_manual_even_with_two_agreeing_domains(self):
+        self.results.extend([
+            {"title":"Dutch Force - Another Day Another Riff",
+             "description":"Another Day Another Riff (Extended Mix). Release Date: 2026-12-11",
+             "url":"https://www.traxsource.com/title/1234/another-day-another-riff"},
+            {"title":"Dutch Force - Another Day Another Riff (Extended Mix)",
+             "description":"Release Date: 2025-12-11",
+             "url":"https://www.beatport.com/track/another-day-another-riff/123"}])
+        report = self.service.find(self.track,True)
+        self.assertNotIn("year",[p["field"] for p in report["saved"]])
+        self.assertEqual({p["value"] for c in report["conflicts"] if c["field"]=="year"
+                          for p in c["options"]},{"2025","2026"})
+        self.assertIsNone(effective(self.catalog,self.track)["year"])
