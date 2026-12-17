@@ -1,4 +1,8 @@
 import tempfile
+import io
+from urllib.error import HTTPError, URLError
+import socket
+from .musicbrainz_provider import MusicBrainzProvider, MusicBrainzUnavailable
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -45,6 +49,35 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.assertTrue(self.auto.run_once())
         self.assertEqual(analyze.call_count,2)
 
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_malformed_track_does_not_block_next(self,analyze,cover):
+        other=self.catalog.add_track("Next",self.root/"next.wav",artist="Artist",digest="next")
+        self.provider.proposal.side_effect=[ValueError("Invalid recording"),None]
+        self.auto.configure(online=True)
+        self.auto.run_once()
+        self.auto.run_once()
+        self.assertEqual(self.provider.proposal.call_count,2)
+        self.assertEqual(self.auto.snapshot()["stages"]["musicbrainz"],{"error":1,"no_match":1})
+
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_network_failure_pauses_only_online_and_retry_resumes(self,analyze,cover):
+        self.provider.proposal.side_effect=[MusicBrainzUnavailable("HTTP 503"),None]
+        self.auto.configure(online=True)
+        self.auto.run_once()
+        state=self.auto.snapshot()
+        self.assertEqual(state["network_failures"],1)
+        self.assertGreater(state["retry_seconds"],0)
+        self.assertEqual(state["message"],"HTTP 503")
+        self.catalog.add_track("Next",self.root/"next.wav",artist="Artist",digest="next")
+        self.auto.run_once()
+        self.assertEqual(self.provider.proposal.call_count,1)
+        self.assertEqual(analyze.call_count,2)
+        self.auto.configure(retry=True)
+        self.auto.run_once()
+        self.assertEqual(self.provider.proposal.call_count,2)
+
     def test_local_bpm_precedes_analysis(self):
         from music_analysis import ANALYSIS_VERSION
         with self.catalog.connect() as c:
@@ -54,6 +87,21 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.assertEqual((row["bpm"],row["musical_key"]),(130,"9A"))
 
 class MusicBrainzTests(unittest.TestCase):
+    def test_canonical_endpoint_and_diagnostics(self):
+        def opener(request,timeout):
+            self.assertTrue(request.full_url.startswith("https://musicbrainz.org/ws/2/recording/?"))
+            return io.BytesIO(b'{"recordings":[]}')
+        self.assertTrue(MusicBrainzProvider(opener,pause=0).verify())
+        for error,expected in [(HTTPError("https://musicbrainz.org",403,"Forbidden",{},None),"HTTP 403"),
+                               (HTTPError("https://musicbrainz.org",503,"Busy",{},None),"HTTP 503"),
+                               (URLError(socket.gaierror("DNS failed")),"DNS")]:
+            with self.subTest(expected=expected):
+                provider=MusicBrainzProvider(Mock(side_effect=error),pause=0)
+                with self.assertRaisesRegex(MusicBrainzUnavailable,expected):
+                    provider.verify()
+        with self.assertRaisesRegex(MusicBrainzUnavailable,"non JSON"):
+            MusicBrainzProvider(lambda *a,**kw:io.BytesIO(b"<html>blocked</html>"),pause=0).verify()
+
     def test_unambiguous_release_only(self):
         from .musicbrainz_provider import MusicBrainzProvider
         provider=MusicBrainzProvider(pause=0)

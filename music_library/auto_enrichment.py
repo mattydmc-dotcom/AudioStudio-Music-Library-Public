@@ -6,7 +6,7 @@ from threading import Event, Lock, Thread
 from .query import BASE, SORTS, FILTERS
 from .metadata_overrides import effective, apply
 from .analysis import analyze_track
-from .musicbrainz_provider import MusicBrainzProvider
+from .musicbrainz_provider import MusicBrainzProvider, MusicBrainzUnavailable
 
 STAGES = {
     "cover": "(d.cover IS NULL OR d.cover='')",
@@ -23,6 +23,8 @@ class AutoEnrichment:
         self._lock = Lock()
         self._current, self._revision, self._error = None, 0, ""
         self._net_retry = 0
+        self._network_failures = 0
+        self._track_error = ""
         with catalog.connect() as c:
             c.execute("""CREATE TABLE IF NOT EXISTS enrichment_attempts(
                 track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -47,6 +49,12 @@ class AutoEnrichment:
             c.execute("UPDATE enrichment_settings SET paused=COALESCE(?,paused),online=COALESCE(?,online) WHERE id=1",(paused,online))
             if retry:
                 c.execute("DELETE FROM enrichment_attempts")
+        if retry or online is True:
+            # Explicit retry may also clear a previous connection backoff.
+            with self._lock:
+                self._net_retry=0
+                self._error=""
+                self._track_error=""
         self._wake.set()
         return self.snapshot()
 
@@ -68,9 +76,14 @@ class AutoEnrichment:
         settings = self.settings()
         with self.catalog.connect() as c:
             counts = {r[0]:r[1] for r in c.execute("SELECT outcome,COUNT(*) FROM enrichment_attempts GROUP BY outcome")}
+            stages={}
+            for stage,outcome,count in c.execute("SELECT stage,outcome,COUNT(*) FROM enrichment_attempts GROUP BY stage,outcome"):
+                stages.setdefault(stage,{})[outcome]=count
         with self._lock:
             return {**settings,"current":self._current,"revision":self._revision,"message":self._error,
-                    "counts":counts,"audio_available":bool(self.ffmpeg and self.ffprobe)}
+                    "counts":counts,"stages":stages,"network_failures":self._network_failures,
+                    "retry_seconds":max(0,int(self._net_retry-time.monotonic()+.999)),
+                    "track_error":self._track_error,"audio_available":bool(self.ffmpeg and self.ffprobe)}
 
     def _mark(self, row, stage, outcome):
         with self.catalog.connect() as c:
@@ -112,6 +125,22 @@ class AutoEnrichment:
             return None
         return bool(apply(self.catalog,proposal,[change["field"] for change in proposal["changes"]])["updated"])
 
+    def verify_online(self):
+        try:
+            self.provider.verify()
+        except (MusicBrainzUnavailable,HTTPError,ValueError) as exc:
+            message=str(exc) if isinstance(exc,MusicBrainzUnavailable) else "Risposta MusicBrainz non valida."
+            with self._lock:
+                self._network_failures+=1
+                self._error=message
+                self._net_retry=time.monotonic()+120
+            return {"verified":False,"message":message}
+        with self._lock:
+            self._error=""
+            self._net_retry=0
+        self._wake.set()
+        return {"verified":True,"message":"Connessione MusicBrainz verificata."}
+
     def run_once(self):
         worked=False
         for stage in STAGES:
@@ -136,16 +165,18 @@ class AutoEnrichment:
                 if stage=="musicbrainz":
                     with self._lock:
                         self._error=""
-            except Exception as exc:
-                if stage=="musicbrainz" and not (isinstance(exc,HTTPError) and exc.code in (400,404)):
-
-                    # Pause network requests after service/network errors, without
-                    # permanently marking the track as processed.
+            except MusicBrainzUnavailable as exc:
+                # A genuine network failure pauses online requests, not local work.
+                with self._lock:
+                    self._network_failures+=1
                     self._net_retry=time.monotonic()+120
-                    with self._lock:
-                        self._error="MusicBrainz non disponibile; nuovo tentativo tra due minuti."
-                else:
-                    self._mark(row,stage,"error")
+                    self._error=str(exc)
+            except Exception as exc:
+                # A bad query, malformed record, or local update failure MUST NOT
+                # block all following tracks in the queue.
+                self._mark(row,stage,"error")
+                with self._lock:
+                    self._track_error="Errore "+stage+": "+row["title"]+" ("+type(exc).__name__+")."
             finally:
                 with self._lock:
                     self._current=None

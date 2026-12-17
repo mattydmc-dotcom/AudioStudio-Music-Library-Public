@@ -38,6 +38,9 @@ class DesktopBridge:
     def library_enrichment_status(self):
         return self._enrichment().snapshot()
 
+    def library_enrichment_verify(self):
+        return self._enrichment().verify_online()
+
     def library_enrichment_configure(self, paused=None, online=None, retry=False):
         return self._enrichment().configure(paused, online, retry)
 

@@ -571,15 +571,28 @@ function startMusicLibrary() {
         enrichmentState=state;
         const stage={cover:"Copertina locale",audio:"Analisi audio",musicbrainz:"MusicBrainz"};
         const counts=state.counts||{};
-        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:"Completamento automatico";
+        const waiting=state.online&&state.retry_seconds>0;
+        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:waiting?"MusicBrainz · attesa rete":"Completamento automatico";
         enrichmentButton.title=(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori";
         const dialog=document.querySelector('[data-library-dialog="discogs"]');
         if(!dialog)return;
         const status=dialog.querySelector("[data-enrichment-status]");
         if(!status)return;
-        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:"In attesa di nuovi brani")+
-            " · "+(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori"+
-            (state.message?" · "+state.message:"")+(state.audio_available?"":" · Motori audio non disponibili");
+        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:waiting?"MusicBrainz in attesa di rete":"In attesa di nuovi brani")+
+            " · "+(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori sui brani"+
+            (state.audio_available?"":" · Motori audio non disponibili");
+        const summary=dialog.querySelector("[data-enrichment-summary]");
+        if(summary){
+            const stages=state.stages||{};
+            summary.textContent=Object.entries(stage).map(([key,name])=>{
+                const values=stages[key]||{};
+                return name+": "+(values.updated||0)+" riuscite, "+(values.no_match||0)+" senza dati, "+(values.error||0)+" errori";
+            }).join(" | ");
+        }
+        const network=dialog.querySelector("[data-enrichment-network]");
+        if(network)network.textContent="MusicBrainz: "+(!state.online?"disattivato":waiting?(state.message||"Rete non disponibile")+" Nuovo tentativo tra "+state.retry_seconds+" s.":state.message||"attivo")+
+            (state.network_failures?" · "+state.network_failures+" problemi di connessione nella sessione":"")+
+            (state.track_error?" · Ultimo errore su brano: "+state.track_error:"");
         dialog.querySelector("[data-online-toggle]").textContent=state.online?"Disattiva MusicBrainz":"Attiva MusicBrainz";
         dialog.querySelector("[data-pause-toggle]").textContent=state.paused?"Riprendi":"Metti in pausa";
     }
@@ -639,8 +652,18 @@ function startMusicLibrary() {
         const autoTitle=document.createElement("h3");autoTitle.textContent="Completamento automatico della libreria";
         const autoExplanation=document.createElement("p");autoExplanation.textContent="Copertine locali e BPM/tonalità mancanti vengono elaborati in background. MusicBrainz può ricercare release, etichetta e anno online, inviando artista e titolo.";
         const autoStatus=document.createElement("p");autoStatus.dataset.enrichmentStatus="";autoStatus.setAttribute("role","status");
+        const autoSummary=document.createElement("p");autoSummary.dataset.enrichmentSummary="";
+        const networkStatus=document.createElement("p");networkStatus.dataset.enrichmentNetwork="";
+        const verifyStatus=document.createElement("p");verifyStatus.setAttribute("role","status");
         const autoControls=document.createElement("div");autoControls.className="actions";
-        const online=document.createElement("button"),pause=document.createElement("button"),retry=document.createElement("button");
+        const online=document.createElement("button"),pause=document.createElement("button"),retry=document.createElement("button"),verifyMB=document.createElement("button");
+        verifyMB.textContent="Verifica MusicBrainz";
+        verifyMB.onclick=async()=>{
+            verifyMB.disabled=true;verifyStatus.textContent="Verifica in corso…";
+            try{const response=await api.library_enrichment_verify();verifyStatus.textContent=response.message;await pollEnrichment();}
+            catch(e){verifyStatus.textContent=e.message;}
+            finally{verifyMB.disabled=false;}
+        };
         online.dataset.onlineToggle="";online.textContent="Attiva MusicBrainz";pause.dataset.pauseToggle="";pause.textContent="Metti in pausa";retry.textContent="Riprova dati mancanti";
         const changeAuto=async(paused,enabled,retryAll=false)=>{
             for(const b of autoControls.children)b.disabled=true;
@@ -651,8 +674,8 @@ function startMusicLibrary() {
         online.onclick=()=>changeAuto(null,!enrichmentState?.online);
         pause.onclick=()=>changeAuto(!enrichmentState?.paused,null);
         retry.onclick=()=>changeAuto(null,null,true);
-        autoControls.append(online,pause,retry);
-        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,autoTitle,autoExplanation,autoStatus,autoControls,close);
+        autoControls.append(online,verifyMB,pause,retry);
+        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,autoControls,verifyStatus,close);
         dialog.style.maxHeight="85vh";dialog.style.overflow="auto";
         if(enrichmentState)renderEnrichment(enrichmentState);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
