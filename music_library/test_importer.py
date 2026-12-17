@@ -65,5 +65,40 @@ class ImportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 import_folder(catalog, invalid, base / "covers")
 
+    def test_on_added_notifies_only_committed_new_unique_incomplete_track(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            catalog=Catalog(base/"catalog.sqlite")
+            tags={"title":"Test","artist":"Artist","album":"","label":"","genre":"Trance","year":2025,
+                  "duration":1,"bpm":128,"musical_key":"8A","bitrate":128,"sample_rate":44100,"format":"WAV"}
+            def write(path,frames):
+                with wave.open(str(path),"wb") as w:
+                    w.setparams((1,2,8000,0,"NONE","not compressed"))
+                    w.writeframes(b"\x00\x00" * frames)
+            events=[]
+            def on_added(track,digest):
+                with catalog.connect() as c:
+                    self.assertTrue(c.execute("SELECT 1 FROM locations WHERE track_id=? AND digest=?",(track,digest)).fetchone())
+                events.append((track,digest))
+            first=base/"first.wav"
+            duplicate=base/"duplicate.wav"
+            write(first,8000)
+            duplicate.write_bytes(first.read_bytes())
+            with patch("music_library.importer.read_metadata",return_value=tags),patch("music_library.importer.cache_cover",return_value=None):
+                import_folder(catalog,first,base/"covers",on_added=on_added)
+                import_folder(catalog,first,base/"covers",on_added=on_added)
+                import_folder(catalog,duplicate,base/"covers",on_added=on_added)
+                write(first,16000)
+                import_folder(catalog,first,base/"covers",on_added=on_added)
+            self.assertEqual(len(events),1)
+            self.assertEqual(len(catalog.page()),2)
+            complete=base/"complete.wav"
+            write(complete,24000)
+            complete_tags={**tags,"album":"Release","label":"Records"}
+            with patch("music_library.importer.read_metadata",return_value=complete_tags),patch("music_library.importer.cache_cover",return_value=base/"cover.jpg"):
+                import_folder(catalog,complete,base/"covers",on_added=on_added)
+            self.assertEqual(len(events),1)
+            self.assertEqual(len(catalog.page()),3)
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,8 @@ class DesktopBridge:
         from music_library.monitored_folders import MonitoredFolders
         if not hasattr(self, "_music_monitor"):
             self._music_monitor = MonitoredFolders(self._library_api().model.catalog,
-                                                   DATA / "music_library" / "covers")
+                                                   DATA / "music_library" / "covers",
+                                                   on_added=self._enrichment().enqueue_import)
         return self._music_monitor
 
     def _enrichment(self):
@@ -50,6 +51,9 @@ class DesktopBridge:
 
     def library_enrichment_configure(self, paused=None, online=None, retry=False, itunes=None, coverart=None):
         return self._enrichment().configure(paused, online, retry, itunes, coverart)
+
+    def library_import_ai_configure(self, enabled):
+        return self._enrichment().configure_import_ai(enabled)
 
     def library_enrichment_close(self):
         if hasattr(self, "_auto_enrichment"):
@@ -143,7 +147,10 @@ class DesktopBridge:
         return self._ai_completion_service().pending(track_id)
 
     def library_ai_confirm(self, track_id, review_id, ids):
-        return self._ai_completion_service().confirm(track_id, review_id, ids)
+        result = self._ai_completion_service().confirm(track_id, review_id, ids)
+        if hasattr(self,"_auto_enrichment"):
+            self._auto_enrichment.dismiss_import_ai_review(track_id)
+        return result
 
     def library_ai_demo(self):
         from music_library.local_ai_trial import demo_data

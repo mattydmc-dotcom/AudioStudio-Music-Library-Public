@@ -252,5 +252,76 @@ class ScanTests(unittest.TestCase):
             self.auto.scan_start(True)
         self.auto.ai_completion.find.assert_not_called()
 
+    def enable_import_ai(self):
+        self.enable_ai()
+        self.auto.ai_completion.pending.return_value=None
+        self.auto.configure_import_ai(True)
+
+    def test_import_ai_only_new_queued_incomplete_recordings(self):
+        old=self.track("Old","label")
+        self.assertFalse(self.auto.enqueue_import(old,"Old"))
+        self.enable_import_ai()
+        complete=self.track("Complete")
+        partial=self.track("New","label")
+        self.auto.enqueue_import(complete,"Complete")
+        self.auto.enqueue_import(partial,"New")
+        self.auto.enqueue_import(partial,"New")
+        self.auto.run_once()
+        self.auto.ai_completion.find.assert_called_once()
+        self.assertEqual(self.auto.ai_completion.find.call_args.args[:2],(partial,True))
+        self.assertEqual(self.auto.snapshot()["import_ai"]["queued"],0)
+        self.assertEqual(self.auto.snapshot()["import_ai"]["remaining"],9)
+        self.auto.run_once()
+        self.auto.ai_completion.find.assert_called_once()
+
+    def test_import_ai_budget_requires_new_authorization_and_resumes_queue(self):
+        self.enable_import_ai()
+        for i in range(11):
+            name="New"+str(i)
+            tid=self.track(name,"label")
+            self.auto.enqueue_import(tid,name)
+        for _ in range(12):
+            self.auto.run_once()
+        self.assertEqual(self.auto.ai_completion.find.call_count,10)
+        state=self.auto.snapshot()["import_ai"]
+        self.assertEqual((state["remaining"],state["queued"]),(0,1))
+        self.assertTrue(state["deferred"])
+        self.auto.configure_import_ai(True)
+        self.auto.run_once()
+        self.assertEqual(self.auto.ai_completion.find.call_count,11)
+
+    def test_import_ai_skips_when_disabled_or_paused(self):
+        self.enable_import_ai()
+        tid=self.track("New","label")
+        self.auto.enqueue_import(tid,"New")
+        self.auto.configure(paused=True)
+        self.assertFalse(self.auto.run_once())
+        self.auto.configure_import_ai(False)
+        self.auto.configure(paused=False)
+        self.assertFalse(self.auto.run_once())
+        self.auto.ai_completion.find.assert_not_called()
+        self.assertEqual(self.auto.snapshot()["import_ai"]["queued"],0)
+
+    def test_import_ai_reuses_prior_review(self):
+        self.enable_import_ai()
+        tid=self.track("New","label")
+        self.auto.enqueue_import(tid,"New")
+        self.auto.ai_completion.pending.return_value={"proposals":[{}],"conflicts":[{}]}
+        self.auto.run_once()
+        self.assertEqual(self.auto.snapshot()["import_ai"]["remaining"],10)
+        self.assertEqual(self.auto.snapshot()["import_ai"]["review"][0]["id"],tid)
+        self.auto.ai_completion.find.assert_not_called()
+
+    def test_import_ai_does_not_repeat_manual_scan_attempt(self):
+        self.enable_import_ai()
+        tid=self.track("New","label")
+        self.auto.enqueue_import(tid,"New")
+        self.auto.scan_start(True,1)
+        self.auto.run_once()
+        self.auto.scan_status()
+        self.auto.run_once()
+        self.auto.ai_completion.find.assert_called_once()
+        self.assertEqual(self.auto.snapshot()["import_ai"]["queued"],0)
+
 if __name__=="__main__":
     unittest.main()

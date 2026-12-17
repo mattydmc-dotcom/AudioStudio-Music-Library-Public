@@ -2,6 +2,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 from .catalog import Catalog
 from .monitored_folders import MonitoredFolders
 
@@ -66,6 +67,21 @@ class MonitoredFolderTests(unittest.TestCase):
         with self.catalog.connect() as c:
             self.assertEqual(c.execute("SELECT available FROM locations").fetchone()[0], 1)
         self.assertEqual(monitor.status()["revision"], 0)
+
+    def test_new_files_from_monitored_folder_notify_import_ai(self):
+        events=[]
+        monitor=MonitoredFolders(self.catalog,self.base/"covers",interval=3600,
+                                 on_added=lambda track,digest:events.append((track,digest)))
+        self.addCleanup(monitor.close)
+        tags={"title":"Track","artist":"Artist","album":"","label":"","genre":"","year":None,
+              "duration":1,"bpm":128,"musical_key":"8A","bitrate":128,"sample_rate":8000,"format":"WAV"}
+        with patch("music_library.importer.read_metadata",return_value=tags),patch("music_library.importer.cache_cover",return_value=None):
+            monitor.import_path(self.root)
+            a=self.track("one.wav")
+            monitor.scan_once()
+            monitor.scan_once()
+        self.assertEqual(len(events),1)
+        self.assertTrue(a.is_file())
 
 if __name__ == "__main__":
     unittest.main()

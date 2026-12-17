@@ -56,6 +56,13 @@ class AutoEnrichment:
         self._scan_ai_processed=0
         self._scan_ai_review=[]
         self._scan_ai_deferred=""
+        self._import_ai_enabled=False
+        self._import_ai_generation=0
+        self._import_ai_queue=OrderedDict()
+        self._import_ai_left=0
+        self._import_ai_processed=0
+        self._import_ai_deferred=""
+        self._import_ai_review=OrderedDict()
         self._stop, self._wake = Event(), Event()
         self._lock = Lock()
         self._scan_lock = Lock()
@@ -94,6 +101,49 @@ class AutoEnrichment:
         self._thread = Thread(target=self._run, name="library-auto-completion", daemon=True) if autostart else None
         if self._thread:
             self._thread.start()
+
+    def enqueue_import(self,track_id,digest):
+        """Session-only queue; the importer invokes this after committing a new track."""
+        with self._lock:
+            if not self._import_ai_enabled or self._stop.is_set():
+                return False
+            self._import_ai_queue.setdefault(track_id,digest)
+        self._wake.set()
+        return True
+
+    def dismiss_import_ai_review(self,track_id):
+        with self._lock:
+            self._import_ai_review.pop(track_id,None)
+
+    def configure_import_ai(self,enabled):
+        """Explicitly authorize another bounded batch, or disable and clear the queue."""
+        if type(enabled) is not bool:
+            raise ValueError("Impostazione AI importazione non valida")
+        if enabled:
+            status=self.web_session.status()
+            if not status["configured"] or status["remaining"]<=0:
+                raise RuntimeError("Configura la ricerca web e verifica i crediti.")
+            if status.get("background_remaining") or status.get("background_inflight"):
+                raise RuntimeError("Interrompi prima la ricerca web di prova.")
+            ai_state=self.ai_completion.ai.status() if self.ai_completion else {}
+            if not ai_state.get("engine") or not ai_state.get("model"):
+                raise RuntimeError("Configura prima motore e modello AI locali.")
+            with self._lock:
+                if not self._import_ai_enabled or self._import_ai_deferred or not self._import_ai_left:
+                    self._import_ai_generation+=1
+                    self._import_ai_left=min(AI_BATCH_LIMIT,status["remaining"])
+                    self._import_ai_processed=0
+                    self._import_ai_deferred=""
+                    self._import_ai_enabled=True
+        else:
+            with self._lock:
+                self._import_ai_generation+=1
+                self._import_ai_enabled=False
+                self._import_ai_queue.clear()
+                self._import_ai_left=0
+                self._import_ai_deferred=""
+        self._wake.set()
+        return self.snapshot()
 
     def settings(self):
         with self.catalog.connect() as c:
@@ -280,6 +330,10 @@ class AutoEnrichment:
         settings = self.settings()
         with self._lock:
             suspended=stage in self._suspended
+            if stage=="ai_import":
+                return (self._import_ai_enabled and self._import_ai_left>0 and self._import_ai_queue
+                        and not self._import_ai_deferred and not self._manual_running
+                        and not self._stop.is_set() and not settings["paused"])
             if stage=="ai":
                 return (self._manual_running and self._scan_ai_enabled and not self._scan_ai_deferred
                         and not self._stop.is_set() and not settings["paused"])
@@ -308,7 +362,10 @@ class AutoEnrichment:
                 stages.setdefault(stage,{})[outcome]=count
         web=self.web_session.status()
         with self._lock:
-            return {**settings,"web":web,"current":self._current,"revision":self._revision,"message":self._error,
+            import_state={"enabled":self._import_ai_enabled,"queued":len(self._import_ai_queue),
+                          "remaining":self._import_ai_left,"processed":self._import_ai_processed,
+                          "deferred":self._import_ai_deferred,"review":list(self._import_ai_review.values())}
+            return {**settings,"import_ai":import_state,"web":web,"current":self._current,"revision":self._revision,"message":self._error,
                     "counts":counts,"stages":stages,"suspended_sources":dict(self._suspended),"network_failures":self._network_failures,
                     "retry_seconds":max(0,int(self._net_retry-time.monotonic()+.999)),
                     "itunes_retry_seconds":max(0,int(self._itunes_retry-time.monotonic()+.999)),
@@ -502,15 +559,93 @@ class AutoEnrichment:
                 self._scan_ai_deferred="Limite richieste AI della scansione raggiunto."
         return bool(report.get("saved") or report.get("cover_saved"))
 
+    def _pick_import_ai(self):
+        # Recheck effective metadata and digest immediately before spending credits.
+        while self._active("ai_import"):
+            with self._lock:
+                if not self._import_ai_queue:
+                    return None
+                track_id,digest=next(iter(self._import_ai_queue.items()))
+                generation=self._import_ai_generation
+            sql=("SELECT t.id,t.title,l.path,l.digest"+BASE+
+                 " JOIN locations l ON l.track_id=t.id AND l.available=1 AND l.digest=?"
+                 " WHERE t.id=? AND "+STAGES["ai"]+
+                 " AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='ai')"
+                 " ORDER BY l.id LIMIT 1")
+            with self.catalog.connect() as c:
+                row=c.execute(sql,(digest,track_id)).fetchone()
+            with self._lock:
+                if generation!=self._import_ai_generation:
+                    return None
+                if row:
+                    return {**dict(row),"generation":generation}
+                self._import_ai_queue.pop(track_id,None)
+        return None
+
+    def _run_import_ai(self,row):
+        status=self.web_session.status()
+        generation=row["generation"]
+        with self._lock:
+            if generation!=self._import_ai_generation or not self._import_ai_enabled or not self._import_ai_left:
+                return None
+            if not status["configured"] or status["remaining"]<=0:
+                self._import_ai_deferred="Ricerca web non configurata o crediti esauriti."
+                return None
+            if status.get("background_remaining") or status.get("background_inflight"):
+                self._import_ai_deferred="Ricerca web di prova in corso."
+                return None
+
+        def stopped():
+            with self._lock:
+                if generation!=self._import_ai_generation or self._stop.is_set():
+                    return True
+            with self.catalog.connect() as c:
+                return not c.execute("SELECT 1 FROM locations WHERE track_id=? AND digest=? AND path=? AND available=1",
+                                     (row["id"],row["digest"],row["path"])).fetchone()
+
+        # Do not repeat a manual AI review already available in this session.
+        try:
+            report=self.ai_completion.pending(row["id"])
+            if not report:
+                with self._lock:
+                    if generation!=self._import_ai_generation or not self._import_ai_left:
+                        return None
+                    # Reserve before network access. Even a failed request cannot
+                    # start an unlimited retry loop or exceed the authorized cap.
+                    self._import_ai_left-=1
+                    self._import_ai_processed+=1
+                report=self.ai_completion.find(row["id"],True,stopped=stopped)
+        except (RuntimeError, ValueError, OSError):
+            with self._lock:
+                if generation==self._import_ai_generation:
+                    self._import_ai_deferred="AI locale o ricerca web non disponibile; autorizza un nuovo lotto dopo la verifica."
+            return None
+        if stopped():
+            with self._lock:
+                if generation==self._import_ai_generation:
+                    self._import_ai_queue.pop(row["id"],None)
+            return None
+        with self._lock:
+            if generation!=self._import_ai_generation:return None
+            self._import_ai_queue.pop(row["id"],None)
+            if report.get("proposals") or report.get("conflicts"):
+                self._import_ai_review[row["id"]]={"id":row["id"],"title":row["title"],
+                    "proposals":len(report.get("proposals",[])),"conflicts":len(report.get("conflicts",[]))}
+                while len(self._import_ai_review)>50:
+                    self._import_ai_review.popitem(last=False)
+            if not self._import_ai_left:
+                self._import_ai_deferred="Limite del lotto raggiunto; autorizza altre richieste."
+        return bool(report.get("saved") or report.get("cover_saved"))
+
     def run_once(self):
         worked=False
-        for stage in STAGES:
+        for stage in (*STAGES,"ai_import"):
             # Exhaust local and already-enabled catalog work before spending AI web credits.
-            if stage=="ai" and worked:
+            if stage in ("ai","ai_import") and worked:
                 continue
             if not self._active(stage) or (stage=="audio" and not (self.ffmpeg and self.ffprobe)) or (stage=="musicbrainz" and time.monotonic()<self._net_retry) or (stage=="itunes" and time.monotonic()<self._itunes_retry) or (stage=="coverart" and time.monotonic()<self._coverart_retry):
                 continue
-            row=self._pick(stage)
+            row=self._pick_import_ai() if stage=="ai_import" else self._pick(stage)
             if not row:
                 if stage=="web":
                     # No more eligible missing-label tracks; end the explicit test.
@@ -549,10 +684,12 @@ class AutoEnrichment:
                     updated=self._online_cover(row)
                 elif stage=="ai":
                     updated=self._run_ai_track(row)
+                elif stage=="ai_import":
+                    updated=self._run_import_ai(row)
                 else:
                     updated=self._online(row,stage)
                 if updated is not None:
-                    self._mark(row,stage,"updated" if updated else "no_match")
+                    self._mark(row,"ai" if stage=="ai_import" else stage,"updated" if updated else "no_match")
                 if stage in NETWORK_STAGES and updated is not None:
                     self._source_success(stage)
             except (ITunesUnavailable,CoverArtUnavailable,MusicBrainzUnavailable) as exc:
@@ -567,6 +704,8 @@ class AutoEnrichment:
                     self.web_session.background_stop()
                 elif stage=="ai":
                     with self._lock:self._scan_ai_deferred="Errore AI; riprova dopo la verifica."
+                elif stage=="ai_import":
+                    with self._lock:self._import_ai_deferred="Errore AI importazione; riprova dopo la verifica."
                 else:
                     self._mark(row,stage,"error")
                 with self._lock:

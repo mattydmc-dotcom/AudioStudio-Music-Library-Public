@@ -7,10 +7,11 @@ from .monitor import reconcile_folder
 
 
 class MonitoredFolders:
-    def __init__(self, catalog, cache_dir, interval=60):
+    def __init__(self, catalog, cache_dir, interval=60, on_added=None):
         if interval < 1:
             raise ValueError("Intervallo minimo: un secondo")
         self.catalog, self.cache_dir, self.interval = catalog, cache_dir, interval
+        self.on_added = on_added
         self._stop, self._scan_lock, self._state_lock = Event(), Lock(), Lock()
         self._revision = 0
         self._reports = {}
@@ -28,7 +29,7 @@ class MonitoredFolders:
             if self._stop.is_set():
                 raise RuntimeError("Monitoraggio in chiusura")
             path = Path(path)
-            report = import_folder(self.catalog, path, self.cache_dir, cancelled=self._stop.is_set)
+            report = import_folder(self.catalog, path, self.cache_dir, cancelled=self._stop.is_set, on_added=self.on_added)
             if path.is_dir() and not path.is_symlink() and not self._stop.is_set():
                 root = str(path.resolve(strict=True))
                 with self.catalog.connect() as c:
@@ -66,7 +67,7 @@ class MonitoredFolders:
                     if not path.is_dir() or path.is_symlink():
                         raise ValueError("Cartella non disponibile")
                     changed = True  # A traversal error can follow a partial import.
-                    report = import_folder(self.catalog, path, self.cache_dir, cancelled=self._stop.is_set)
+                    report = import_folder(self.catalog, path, self.cache_dir, cancelled=self._stop.is_set, on_added=self.on_added)
                     changed = any(report.get(k, 0) for k in ("added", "updated", "restored"))
                     if not report["errors"] and not self._stop.is_set():
                         changed = bool(reconcile_folder(self.catalog, path)) or changed

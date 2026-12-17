@@ -1004,7 +1004,7 @@ function startMusicLibrary() {
     enrichmentButton.onclick=()=>discogsSettings();
     function renderEnrichment(state){
         enrichmentState=state;
-        const stage={cover:"Copertina locale",audio:"Analisi audio",web:"Ricerca web",musicbrainz:"MusicBrainz",coverart:"Cover Art Archive",itunes:"iTunes"};
+        const stage={cover:"Copertina locale",audio:"Analisi audio",web:"Ricerca web",musicbrainz:"MusicBrainz",coverart:"Cover Art Archive",itunes:"iTunes",ai:"AI libreria",ai_import:"AI nuovi brani"};
         const counts=state.counts||{};
         const waiting=state.online&&state.retry_seconds>0;
         const waitingIT=state.itunes&&state.itunes_retry_seconds>0;
@@ -1025,6 +1025,7 @@ function startMusicLibrary() {
             const stages=state.stages||{};
             summary.textContent=Object.entries(stage).map(([key,name])=>{
                 if(key==="web"){const w=state.web||{};return name+": "+(w.searched||0)+" brani cercati, "+(w.pending_count||0)+" da verificare";}
+                if(key==="ai_import"){const a=state.import_ai||{};return name+": "+(a.processed||0)+" tentativi autorizzati";}
                 const values=stages[key]||{};
                 return name+": "+(values.updated||0)+" riuscite, "+(values.no_match||0)+" senza dati, "+(values.error||0)+" errori";
             }).join(" | ");
@@ -1041,6 +1042,28 @@ function startMusicLibrary() {
         dialog.querySelector("[data-coverart-toggle]").textContent=state.coverart?"Disattiva copertine online":"Attiva copertine online";
         dialog.querySelector("[data-online-toggle]").textContent=state.online?"Disattiva MusicBrainz":"Attiva MusicBrainz";
         dialog.querySelector("[data-pause-toggle]").textContent=state.paused?"Riprendi":"Metti in pausa";
+        const a=state.import_ai||{};
+        const importStatus=dialog.querySelector("[data-import-ai-status]");
+        const importToggle=dialog.querySelector("[data-import-ai-toggle]");
+        const importMore=dialog.querySelector("[data-import-ai-more]");
+        if(importStatus)importStatus.textContent="AI nuovi brani: "+(!a.enabled?"disattivata":a.deferred||"attiva")+
+            " · "+(a.queued||0)+" in coda · "+(a.remaining||0)+" richieste disponibili nel lotto.";
+        if(importToggle)importToggle.textContent=a.enabled?"Disattiva AI nuovi brani":"Attiva AI nuovi brani";
+        if(importMore)importMore.hidden=!a.enabled||(!a.deferred&&a.remaining>0);
+        const importReview=dialog.querySelector("[data-import-ai-review]");
+        if(importReview){
+            const key=JSON.stringify(a.review||[]);
+            if(importReview.dataset.key!==key){
+                importReview.dataset.key=key;importReview.replaceChildren();
+                if(a.review?.length){
+                    const heading=document.createElement("h4");heading.textContent="Risultati AI dei nuovi brani";importReview.append(heading);
+                    for(const item of a.review){
+                        const p=document.createElement("p");p.append(document.createTextNode(item.title+" · "+item.conflicts+" incongruenze, "+item.proposals+" proposte "));
+                        const b=document.createElement("button");b.textContent="Apri risultati AI";b.onclick=()=>{dialog.close();webLookup(item.id);};p.append(b);importReview.append(p);
+                    }
+                }
+            }
+        }
     }
     async function pollEnrichment(){
         if(pollingEnrichment)return;
@@ -1104,6 +1127,8 @@ function startMusicLibrary() {
         const networkStatus=document.createElement("p");networkStatus.dataset.enrichmentNetwork="";
         const itunesStatus=document.createElement("p");itunesStatus.dataset.enrichmentItunes="";
         const coverStatus=document.createElement("p");coverStatus.dataset.enrichmentCoverart="";
+        const importAIStatus=document.createElement("p");importAIStatus.dataset.importAiStatus="";importAIStatus.setAttribute("role","status");
+        const importAIReview=document.createElement("div");importAIReview.dataset.importAiReview="";
         const verifyStatus=document.createElement("p");verifyStatus.setAttribute("role","status");
         const autoControls=document.createElement("div");autoControls.className="actions";
         const online=document.createElement("button"),pause=document.createElement("button"),retry=document.createElement("button"),verifyMB=document.createElement("button"),itunes=document.createElement("button"),verifyIT=document.createElement("button"),coverart=document.createElement("button"),verifyCover=document.createElement("button");
@@ -1144,7 +1169,20 @@ function startMusicLibrary() {
         autoControls.style.flexWrap="wrap";
         coverart.onclick=()=>changeAuto(null,null,false,null,!enrichmentState?.coverart);
         autoControls.append(online,verifyMB,itunes,verifyIT,coverart,verifyCover,pause,retry);
-        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,webButton,autoWeb,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,itunesStatus,coverStatus,autoControls,verifyStatus,close);
+        const importAIHelp=document.createElement("p");importAIHelp.textContent="L’AI sui nuovi brani è facoltativa e valida solo per questa sessione. Ogni attivazione autorizza al massimo 10 ricerche; dopo il limite i brani restano in coda. Disattivandola svuoti la coda, senza eliminare dati già salvati.";
+        const importAIControls=document.createElement("div");importAIControls.className="actions";importAIControls.style.flexWrap="wrap";
+        const importToggle=document.createElement("button");importToggle.dataset.importAiToggle="";importToggle.textContent="Attiva AI nuovi brani";
+        const importMore=document.createElement("button");importMore.dataset.importAiMore="";importMore.textContent="Autorizza altre 10 richieste";importMore.hidden=true;
+        async function changeImportAI(enabled){
+            importToggle.disabled=importMore.disabled=true;
+            try{renderEnrichment(await api.library_import_ai_configure(enabled));}
+            catch(e){importAIStatus.textContent=e.message;}
+            finally{importToggle.disabled=importMore.disabled=false;}
+        }
+        importToggle.onclick=()=>changeImportAI(!enrichmentState?.import_ai?.enabled);
+        importMore.onclick=()=>changeImportAI(true);
+        importAIControls.append(importToggle,importMore);
+        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,webButton,autoWeb,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,itunesStatus,coverStatus,autoControls,verifyStatus,importAIHelp,importAIStatus,importAIControls,importAIReview,close);
         dialog.style.maxHeight="85vh";dialog.style.overflow="auto";
         if(enrichmentState)renderEnrichment(enrichmentState);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});

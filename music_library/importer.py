@@ -7,7 +7,7 @@ from .metadata import read_metadata
 from .covers import cache_cover
 from uuid import uuid4
 
-def import_folder(catalog, root, cache_dir, force=False, cancelled=None):
+def import_folder(catalog, root, cache_dir, force=False, cancelled=None, on_added=None):
     root = Path(root)
     if root.is_symlink():
         raise ValueError("Collegamento simbolico non supportato")
@@ -80,6 +80,14 @@ def import_folder(catalog, root, cache_dir, force=False, cancelled=None):
                 c.execute("INSERT INTO imported_details VALUES(?,?,?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET bpm=excluded.bpm,musical_key=excluded.musical_key,bitrate=excluded.bitrate,sample_rate=excluded.sample_rate,format=excluded.format,cover=excluded.cover", (identifier,tags["bpm"],tags["musical_key"],tags["bitrate"],tags["sample_rate"],tags["format"],cover.name if cover else None))
                 c.execute("INSERT OR REPLACE INTO scan_signatures VALUES(?,?,?)", (key,digest,encoded))
             report["updated" if existing else "added"] += 1
+            # Notify only after the new recording is committed. Never queue a
+            # duplicate, a rescan, a restored file or a complete recording.
+            if on_added and not existing and not matches and tags["artist"] and (tags["title"] or path.stem):
+                if not cover or any(not tags[field] for field in ("album","label","genre","year")):
+                    try:
+                        on_added(identifier,digest)
+                    except Exception:
+                        report["ai_queue_errors"]=report.get("ai_queue_errors",0)+1
         except Exception as exc:
             report["errors"].append({"path":str(path),"error":str(exc)})
     return report
