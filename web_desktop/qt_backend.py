@@ -174,8 +174,10 @@ class DesktopBridge:
         import os
         from music_library.discogs_service import DiscogsService
         if not hasattr(self, "_discogs"):
+            import app_paths
             root = os.environ.get("LOCALAPPDATA")
-            path = Path(root) / "AudioStudioMusicLibrary" / "credentials" / "discogs.bin" if root else None
+            path = (app_paths.DATA / "credentials" / "discogs.bin" if getattr(app_paths,"TRIAL_MODE",False)
+                    else Path(root) / "AudioStudioMusicLibrary" / "credentials" / "discogs.bin" if root else None)
             self._discogs = DiscogsService(self._library_api().model.catalog, path)
         return self._discogs
 

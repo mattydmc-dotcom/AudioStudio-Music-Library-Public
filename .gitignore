@@ -21,3 +21,5 @@ portable.flag
 # Local-only portable builder output
 /.portable-build/
 /AudioStudioMusicLibrary/
+/Dati-Collaudo-Music-Library/
+/.collaudo-*/

@@ -116,7 +116,8 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
     icon = QIcon(str(root / "web_desktop" / "assets" / "audiostudio.svg"))
     app.setWindowIcon(icon)
     view.setWindowIcon(icon)
-    view.setWindowTitle("AudioStudio — Music Library")
+    import app_paths
+    view.setWindowTitle("AudioStudio — Music Library · Collaudo" if getattr(app_paths,"TRIAL_MODE",False) else "AudioStudio — Music Library")
     view.resize(1648, 920)
     view.setMinimumSize(1100, 680)
     entry = root / "web_desktop" / "music_library.html"
@@ -225,3 +226,4 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
 
 if __name__ == "__main__":
     sys.exit(main())
+
