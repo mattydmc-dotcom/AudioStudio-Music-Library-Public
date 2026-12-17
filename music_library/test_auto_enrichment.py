@@ -78,6 +78,43 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.auto.run_once()
         self.assertEqual(self.provider.proposal.call_count,2)
 
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_independent_itunes_opt_in_and_musicbrainz_failure(self,analyze,cover):
+        itunes=Mock()
+        itunes.proposal.return_value={"track_id":self.track,"provider":"itunes","external_id":"123",
+            "source_url":"https://music.apple.com/it/album/track/456?i=123",
+            "changes":[{"field":"album","current":"","proposed":"Release"},{"field":"year","current":None,"proposed":2026}]}
+        self.auto.itunes_provider=itunes
+        self.auto.run_once()
+        itunes.proposal.assert_not_called()
+        self.provider.proposal.side_effect=MusicBrainzUnavailable("HTTP 503")
+        self.auto.configure(online=True,itunes=True)
+        self.auto.run_once()
+        self.assertEqual(effective(self.catalog,self.track)["album"],"Release")
+        self.assertEqual(effective(self.catalog,self.track)["year"],2026)
+        self.assertGreater(self.auto.snapshot()["retry_seconds"],0)
+        self.assertEqual(self.auto.snapshot()["itunes_retry_seconds"],0)
+        self.assertEqual(self.auto.snapshot()["stages"]["itunes"],{"updated":1})
+        self.assertTrue(self.auto.settings()["itunes"])
+        self.auto.run_once()
+        self.assertEqual(itunes.proposal.call_count,1)
+
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_itunes_network_failure_does_not_block_musicbrainz(self,analyze,cover):
+        from .itunes_provider import ITunesUnavailable
+        self.auto.itunes_provider=Mock()
+        self.auto.itunes_provider.proposal.side_effect=ITunesUnavailable("HTTP 429")
+        self.auto.configure(online=True,itunes=True)
+        self.auto.run_once()
+        state=self.auto.snapshot()
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Label")
+        self.assertGreater(state["itunes_retry_seconds"],0)
+        self.assertEqual(state["retry_seconds"],0)
+        self.assertEqual(state["itunes_failures"],1)
+        self.assertNotIn("itunes",state["stages"])
+
     def test_local_bpm_precedes_analysis(self):
         from music_analysis import ANALYSIS_VERSION
         with self.catalog.connect() as c:

@@ -14,6 +14,11 @@ def apply(catalog, proposal, fields):
     elif provider == "musicbrainz":
         identifier = str(UUID(identifier))
         source_url = "https://musicbrainz.org/release/"+identifier
+    elif provider == "itunes":
+        from .itunes_provider import track_link
+        if not identifier.isascii() or not identifier.isdecimal() or len(identifier)>20 or int(identifier)<=0:
+            raise ValueError("Identificativo iTunes non valido")
+        source_url=track_link(proposal.get("source_url"),identifier)
     elif provider == "web":
         from .web_search_provider import source_url as validate_url
         source_url = validate_url(proposal.get("source_url"))
@@ -35,6 +40,14 @@ def apply(catalog, proposal, fields):
         row = c.execute("SELECT * FROM tracks WHERE id=?", (proposal["track_id"],)).fetchone()
         if row is None:
             raise ValueError("Brano non presente")
+        identity=proposal.get("identity",{})
+        if not isinstance(identity,dict) or not set(identity)<={"artist","title","album","duration"}:
+            raise ValueError("Identità del brano non valida")
+        for field,expected in identity.items():
+            previous=c.execute("SELECT value FROM metadata_overrides WHERE track_id=? AND field=?",(proposal["track_id"],field)).fetchone()
+            current=json.loads(previous[0]) if previous else row[field]
+            if current!=expected:
+                raise ValueError("Identità del brano cambiata durante la ricerca")
         for field in sorted(chosen):
             change = changes[field]
             previous = c.execute("SELECT value FROM metadata_overrides WHERE track_id=? AND field=?", (proposal["track_id"],field)).fetchone()
@@ -43,6 +56,10 @@ def apply(catalog, proposal, fields):
                 raise ValueError("Metadati cambiati: ripetere il confronto")
             if provider == "web" and (field not in WEB_FIELDS or not is_missing(current)):
                 raise ValueError("La ricerca web può completare solo dati mancanti")
+            if provider == "itunes" and (field not in {"album","year"} or not is_missing(current)):
+                raise ValueError("iTunes può completare solo release e anno mancanti")
+            if proposal.get("identity") and not is_missing(current):
+                raise ValueError("Il completamento automatico non sostituisce dati esistenti")
             value = change["proposed"]
             if field == "year":
                 if type(value) is not int or not 1000 <= value <= 9999:

@@ -38,11 +38,11 @@ class DesktopBridge:
     def library_enrichment_status(self):
         return self._enrichment().snapshot()
 
-    def library_enrichment_verify(self):
-        return self._enrichment().verify_online()
+    def library_enrichment_verify(self, source="musicbrainz"):
+        return self._enrichment().verify_online(source)
 
-    def library_enrichment_configure(self, paused=None, online=None, retry=False):
-        return self._enrichment().configure(paused, online, retry)
+    def library_enrichment_configure(self, paused=None, online=None, retry=False, itunes=None):
+        return self._enrichment().configure(paused, online, retry, itunes)
 
     def library_enrichment_close(self):
         if hasattr(self, "_auto_enrichment"):
