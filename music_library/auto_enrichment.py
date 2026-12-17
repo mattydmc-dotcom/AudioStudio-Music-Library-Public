@@ -1,5 +1,7 @@
 """Persistent background completion of missing local and independently enabled online metadata."""
 import time
+from collections import OrderedDict
+from uuid import UUID
 from urllib.error import HTTPError
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -8,20 +10,24 @@ from .metadata_overrides import effective, apply
 from .analysis import analyze_track
 from .musicbrainz_provider import MusicBrainzProvider, MusicBrainzUnavailable
 from .itunes_provider import ITunesProvider, ITunesUnavailable
+from .coverart_provider import CoverArtProvider, CoverArtUnavailable
+from .metadata_matching import normalize
 
 STAGES = {
     "cover": "(d.cover IS NULL OR d.cover='')",
     "audio": "("+SORTS["bpm"]+" IS NULL OR "+FILTERS["key"]+" IS NULL)",
     "musicbrainz": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.label='' OR t.year IS NULL))",
+    "coverart": "(t.artist<>'' AND t.title<>'' AND (d.cover IS NULL OR d.cover=''))",
     "itunes": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.year IS NULL))",
 }
 
 class AutoEnrichment:
-    def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None):
+    def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None):
         self.catalog, self.cache_dir = catalog, Path(cache_dir)
         self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
         self.provider = provider or MusicBrainzProvider()
         self.itunes_provider = itunes_provider or ITunesProvider()
+        self.coverart_provider=coverart_provider or CoverArtProvider()
         self._stop, self._wake = Event(), Event()
         self._lock = Lock()
         self._current, self._revision, self._error = None, 0, ""
@@ -31,6 +37,10 @@ class AutoEnrichment:
         self._itunes_retry=0
         self._itunes_error=""
         self._itunes_failures=0
+        self._coverart_retry=0
+        self._coverart_error=""
+        self._coverart_failures=0
+        self._mb_cache=OrderedDict()
         with catalog.connect() as c:
             c.execute("""CREATE TABLE IF NOT EXISTS enrichment_attempts(
                 track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -40,21 +50,26 @@ class AutoEnrichment:
                 id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL, online INTEGER NOT NULL)""")
             if "itunes" not in {row[1] for row in c.execute("PRAGMA table_info(enrichment_settings)")}:
                 c.execute("ALTER TABLE enrichment_settings ADD COLUMN itunes INTEGER NOT NULL DEFAULT 0")
-            c.execute("INSERT OR IGNORE INTO enrichment_settings(id,paused,online,itunes) VALUES(1,0,0,0)")
+            if "coverart" not in {row[1] for row in c.execute("PRAGMA table_info(enrichment_settings)")}:
+                c.execute("ALTER TABLE enrichment_settings ADD COLUMN coverart INTEGER NOT NULL DEFAULT 0")
+            c.execute("INSERT OR IGNORE INTO enrichment_settings(id,paused,online,itunes,coverart) VALUES(1,0,0,0,0)")
+            c.execute("""CREATE TABLE IF NOT EXISTS cover_art_sources(
+                track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL, external_id TEXT NOT NULL, source_url TEXT NOT NULL, cover TEXT NOT NULL)""")
         self._thread = Thread(target=self._run, name="library-auto-completion", daemon=True) if autostart else None
         if self._thread:
             self._thread.start()
 
     def settings(self):
         with self.catalog.connect() as c:
-            row = c.execute("SELECT paused,online,itunes FROM enrichment_settings WHERE id=1").fetchone()
-        return {"paused":bool(row[0]),"online":bool(row[1]),"itunes":bool(row[2])}
+            row = c.execute("SELECT paused,online,itunes,coverart FROM enrichment_settings WHERE id=1").fetchone()
+        return {"paused":bool(row[0]),"online":bool(row[1]),"itunes":bool(row[2]),"coverart":bool(row[3])}
 
-    def configure(self, paused=None, online=None, retry=False, itunes=None):
-        if any(value is not None and type(value) is not bool for value in (paused,online,itunes)) or type(retry) is not bool:
+    def configure(self, paused=None, online=None, retry=False, itunes=None, coverart=None):
+        if any(value is not None and type(value) is not bool for value in (paused,online,itunes,coverart)) or type(retry) is not bool:
             raise ValueError("Impostazione non valida")
         with self.catalog.connect() as c:
-            c.execute("UPDATE enrichment_settings SET paused=COALESCE(?,paused),online=COALESCE(?,online),itunes=COALESCE(?,itunes) WHERE id=1",(paused,online,itunes))
+            c.execute("UPDATE enrichment_settings SET paused=COALESCE(?,paused),online=COALESCE(?,online),itunes=COALESCE(?,itunes),coverart=COALESCE(?,coverart) WHERE id=1",(paused,online,itunes,coverart))
             if retry:
                 c.execute("DELETE FROM enrichment_attempts")
         if retry or online is True:
@@ -67,17 +82,23 @@ class AutoEnrichment:
             with self._lock:
                 self._itunes_retry=0
                 self._itunes_error=""
+        if retry or coverart is True:
+            with self._lock:
+                self._coverart_retry=0
+                self._coverart_error=""
+                self._mb_cache.clear()
         self._wake.set()
         return self.snapshot()
 
     def _active(self, stage):
         settings = self.settings()
-        return not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"])
+        return not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"]) and (stage!="coverart" or settings["coverart"])
 
     def _pick(self, stage):
         sql = ("SELECT t.id,t.title,l.path,l.digest"+BASE+
                " JOIN locations l ON l.id=(SELECT id FROM locations WHERE track_id=t.id AND available=1 ORDER BY id LIMIT 1)"
                " WHERE l.digest IS NOT NULL AND "+STAGES[stage]+
+               (" AND EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover')" if stage=="coverart" else "")+
                " AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage=?)"+
                " ORDER BY l.id LIMIT 1")
         with self.catalog.connect() as c:
@@ -97,6 +118,8 @@ class AutoEnrichment:
                     "retry_seconds":max(0,int(self._net_retry-time.monotonic()+.999)),
                     "itunes_retry_seconds":max(0,int(self._itunes_retry-time.monotonic()+.999)),
                     "itunes_message":self._itunes_error,"itunes_failures":self._itunes_failures,
+                    "coverart_retry_seconds":max(0,int(self._coverart_retry-time.monotonic()+.999)),
+                    "coverart_message":self._coverart_error,"coverart_failures":self._coverart_failures,
                     "track_error":self._track_error,"audio_available":bool(self.ffmpeg and self.ffprobe)}
 
     def _mark(self, row, stage, outcome):
@@ -124,10 +147,89 @@ class AutoEnrichment:
                  WHERE imported_details.cover IS NULL OR imported_details.cover=''""",(row["id"],cover.name))
         return True
 
+    @staticmethod
+    def _match_key(row,local):
+        return (row["id"],row["digest"])+tuple(local.get(f) for f in ("artist","title","album","year","label","duration"))
+
+    def _remember_match(self,row,local,proposal):
+        key=self._match_key(row,local)
+        with self._lock:
+            self._mb_cache[key]=proposal
+            self._mb_cache.move_to_end(key)
+            while len(self._mb_cache)>128:
+                self._mb_cache.popitem(last=False)
+
+    def _mb_proposal(self,row,local):
+        key=self._match_key(row,local)
+        with self._lock:
+            if key in self._mb_cache:
+                self._mb_cache.move_to_end(key)
+                return self._mb_cache[key]
+        proposal=self.provider.proposal(local)
+        self._remember_match(row,local,proposal)
+        return proposal
+
+    def _online_cover(self,row):
+        from .covers import cache_image
+        local=effective(self.catalog,row["id"])
+        # If another stage already matched this exact recording, reuse that release.
+        key=self._match_key(row,local)
+        with self._lock:
+            pending=key not in self._mb_cache and time.monotonic()<self._net_retry
+            retry=self._net_retry
+        if pending:
+            with self._lock:
+                self._coverart_retry=retry
+                self._coverart_error="Identificazione MusicBrainz in attesa di rete."
+            return None
+        try:
+            proposal=self._mb_proposal(row,local)
+        except MusicBrainzUnavailable as exc:
+            raise CoverArtUnavailable("Identificazione MusicBrainz: "+str(exc)) from None
+        if not self._active("coverart"):
+            return None
+        if not proposal or proposal.get("provider")!="musicbrainz":
+            return False
+        # The metadata match must also agree with the known release edition/year.
+        title=proposal.get("release_title")
+        year=proposal.get("release_year")
+        if not title or (local.get("album") and normalize(local["album"])!=normalize(title)):
+            return False
+        if local.get("year") and (not year or local["year"]!=year):
+            return False
+        mbid=str(UUID(proposal["external_id"]))
+        data=self.coverart_provider.front(mbid)
+        if not self._active("coverart"):
+            return None
+        if not data:
+            return False
+        cover=cache_image(data,self.cache_dir)
+        if not cover:
+            raise ValueError("Immagine copertina non valida")
+        # Never change audio files, or a cover added while the network request was running.
+        with self.catalog.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not c.execute("SELECT 1 FROM locations WHERE track_id=? AND digest=? AND path=? AND available=1",
+                             (row["id"],row["digest"],row["path"])).fetchone():
+                return None
+            actual=c.execute("SELECT t.artist,t.title,t.album,t.year,t.duration,d.cover"+BASE+" WHERE t.id=?",(row["id"],)).fetchone()
+            if actual is None or any(actual[f]!=local.get(f) for f in ("artist","title","album","year","duration")):
+                return None
+            if actual["cover"]:
+                return False
+            result=c.execute("""INSERT INTO imported_details(track_id,cover) VALUES(?,?)
+                 ON CONFLICT(track_id) DO UPDATE SET cover=excluded.cover
+                 WHERE imported_details.cover IS NULL OR imported_details.cover=''""",(row["id"],cover.name))
+            if not result.rowcount:
+                return False
+            c.execute("""INSERT INTO cover_art_sources(track_id,provider,external_id,source_url,cover) VALUES(?,?,?,?,?)
+                ON CONFLICT(track_id) DO UPDATE SET provider=excluded.provider,external_id=excluded.external_id,source_url=excluded.source_url,cover=excluded.cover""",
+                (row["id"],"coverartarchive",mbid,"https://coverartarchive.org/release/"+mbid+"/front-500",cover.name))
+        return True
+
     def _online(self, row, stage):
         local = effective(self.catalog,row["id"])
-        provider=self.itunes_provider if stage=="itunes" else self.provider
-        proposal = provider.proposal(local)
+        proposal=self.itunes_provider.proposal(local) if stage=="itunes" else self._mb_proposal(row,local)
         if not self._active(stage):
             return None
         if not proposal or not proposal["changes"]:
@@ -139,9 +241,29 @@ class AutoEnrichment:
         if not valid:
             return None
         proposal["identity"]={f:local.get(f) for f in ("artist","title","album","duration")}
-        return bool(apply(self.catalog,proposal,[change["field"] for change in proposal["changes"]])["updated"])
+        updated=bool(apply(self.catalog,proposal,[change["field"] for change in proposal["changes"]])["updated"])
+        if updated and stage=="musicbrainz":
+            after={**local,**{change["field"]:change["proposed"] for change in proposal["changes"]}}
+            # Keep the release match, but do not reuse already-applied field changes.
+            self._remember_match(row,after,{**proposal,"changes":[]})
+        return updated
 
     def verify_online(self, source="musicbrainz"):
+        if source=="coverart":
+            try:
+                self.coverart_provider.verify()
+            except (CoverArtUnavailable,ValueError) as exc:
+                message=str(exc)
+                with self._lock:
+                    self._coverart_failures+=1
+                    self._coverart_error=message
+                    self._coverart_retry=time.monotonic()+120
+                return {"verified":False,"message":message}
+            with self._lock:
+                self._coverart_error=""
+                self._coverart_retry=0
+            self._wake.set()
+            return {"verified":True,"message":"Connessione Cover Art Archive verificata."}
         if source=="itunes":
             try:
                 self.itunes_provider.verify()
@@ -176,7 +298,7 @@ class AutoEnrichment:
     def run_once(self):
         worked=False
         for stage in STAGES:
-            if not self._active(stage) or (stage=="audio" and not (self.ffmpeg and self.ffprobe)) or (stage=="musicbrainz" and time.monotonic()<self._net_retry) or (stage=="itunes" and time.monotonic()<self._itunes_retry):
+            if not self._active(stage) or (stage=="audio" and not (self.ffmpeg and self.ffprobe)) or (stage=="musicbrainz" and time.monotonic()<self._net_retry) or (stage=="itunes" and time.monotonic()<self._itunes_retry) or (stage=="coverart" and time.monotonic()<self._coverart_retry):
                 continue
             row=self._pick(stage)
             if not row:
@@ -190,6 +312,8 @@ class AutoEnrichment:
                 elif stage=="audio":
                     result=analyze_track(self.catalog,row["id"],self.ffmpeg,self.ffprobe)
                     updated=bool(result.get("bpm") or result.get("camelot"))
+                elif stage=="coverart":
+                    updated=self._online_cover(row)
                 else:
                     updated=self._online(row,stage)
                 if updated is not None:
@@ -200,12 +324,20 @@ class AutoEnrichment:
                 elif stage=="itunes":
                     with self._lock:
                         self._itunes_error=""
+                elif stage=="coverart" and updated is not None:
+                    with self._lock:
+                        self._coverart_error=""
             except ITunesUnavailable as exc:
                 # Independent backoff: no failure is attributed to the track.
                 with self._lock:
                     self._itunes_failures+=1
                     self._itunes_retry=time.monotonic()+120
                     self._itunes_error=str(exc)
+            except CoverArtUnavailable as exc:
+                with self._lock:
+                    self._coverart_failures+=1
+                    self._coverart_retry=time.monotonic()+120
+                    self._coverart_error=str(exc)
             except MusicBrainzUnavailable as exc:
                 # A genuine network failure pauses online requests, not local work.
                 with self._lock:

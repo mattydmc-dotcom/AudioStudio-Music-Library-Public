@@ -662,17 +662,18 @@ function startMusicLibrary() {
     enrichmentButton.onclick=()=>discogsSettings();
     function renderEnrichment(state){
         enrichmentState=state;
-        const stage={cover:"Copertina locale",audio:"Analisi audio",musicbrainz:"MusicBrainz",itunes:"iTunes"};
+        const stage={cover:"Copertina locale",audio:"Analisi audio",musicbrainz:"MusicBrainz",coverart:"Cover Art Archive",itunes:"iTunes"};
         const counts=state.counts||{};
         const waiting=state.online&&state.retry_seconds>0;
         const waitingIT=state.itunes&&state.itunes_retry_seconds>0;
-        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:waiting||waitingIT?"Completamento · attesa rete":"Completamento automatico";
+        const waitingCover=state.coverart&&state.coverart_retry_seconds>0;
+        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:waiting||waitingIT||waitingCover?"Completamento · attesa rete":"Completamento automatico";
         enrichmentButton.title=(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori";
         const dialog=document.querySelector('[data-library-dialog="discogs"]');
         if(!dialog)return;
         const status=dialog.querySelector("[data-enrichment-status]");
         if(!status)return;
-        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:waiting||waitingIT?"Fonte online in attesa di rete":"In attesa di nuovi brani")+
+        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:waiting||waitingIT||waitingCover?"Fonte online in attesa di rete":"In attesa di nuovi brani")+
             " · "+(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori sui brani"+
             (state.audio_available?"":" · Motori audio non disponibili");
         const summary=dialog.querySelector("[data-enrichment-summary]");
@@ -690,6 +691,9 @@ function startMusicLibrary() {
         const itunesNetwork=dialog.querySelector("[data-enrichment-itunes]");
         if(itunesNetwork)itunesNetwork.textContent="iTunes: "+(!state.itunes?"disattivato":waitingIT?(state.itunes_message||"Rete non disponibile")+" Nuovo tentativo tra "+state.itunes_retry_seconds+" s.":state.itunes_message||"attivo")+(state.itunes_failures?" · "+state.itunes_failures+" problemi di connessione nella sessione":"");
         dialog.querySelector("[data-itunes-toggle]").textContent=state.itunes?"Disattiva iTunes":"Attiva iTunes";
+        const coverNetwork=dialog.querySelector("[data-enrichment-coverart]");
+        if(coverNetwork)coverNetwork.textContent="Cover Art Archive: "+(!state.coverart?"disattivato":waitingCover?(state.coverart_message||"Rete non disponibile")+" Nuovo tentativo tra "+state.coverart_retry_seconds+" s.":state.coverart_message||"attivo")+(state.coverart_failures?" · "+state.coverart_failures+" problemi di connessione nella sessione":"");
+        dialog.querySelector("[data-coverart-toggle]").textContent=state.coverart?"Disattiva copertine online":"Attiva copertine online";
         dialog.querySelector("[data-online-toggle]").textContent=state.online?"Disattiva MusicBrainz":"Attiva MusicBrainz";
         dialog.querySelector("[data-pause-toggle]").textContent=state.paused?"Riprendi":"Metti in pausa";
     }
@@ -748,14 +752,23 @@ function startMusicLibrary() {
         renderButtons();
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
         const autoTitle=document.createElement("h3");autoTitle.textContent="Completamento automatico della libreria";
-        const autoExplanation=document.createElement("p");autoExplanation.textContent="Copertine locali e BPM/tonalità mancanti vengono elaborati in background. MusicBrainz ricerca release, etichetta e anno. Il catalogo iTunes è una fonte alternativa per release e anno, senza account. Le fonti online facoltative inviano artista e titolo; non scaricano audio.";
+        const autoExplanation=document.createElement("p");autoExplanation.textContent="Copertine locali e BPM/tonalità mancanti vengono elaborati in background. MusicBrainz ricerca release, etichetta e anno. Il catalogo iTunes è una fonte alternativa per release e anno, senza account. Cover Art Archive cerca la copertina frontale della release esatta identificata tramite MusicBrainz e ne salva una miniatura nella libreria locale. Le fonti online facoltative inviano artista e titolo; non scaricano audio.";
         const autoStatus=document.createElement("p");autoStatus.dataset.enrichmentStatus="";autoStatus.setAttribute("role","status");
         const autoSummary=document.createElement("p");autoSummary.dataset.enrichmentSummary="";
         const networkStatus=document.createElement("p");networkStatus.dataset.enrichmentNetwork="";
         const itunesStatus=document.createElement("p");itunesStatus.dataset.enrichmentItunes="";
+        const coverStatus=document.createElement("p");coverStatus.dataset.enrichmentCoverart="";
         const verifyStatus=document.createElement("p");verifyStatus.setAttribute("role","status");
         const autoControls=document.createElement("div");autoControls.className="actions";
-        const online=document.createElement("button"),pause=document.createElement("button"),retry=document.createElement("button"),verifyMB=document.createElement("button"),itunes=document.createElement("button"),verifyIT=document.createElement("button");
+        const online=document.createElement("button"),pause=document.createElement("button"),retry=document.createElement("button"),verifyMB=document.createElement("button"),itunes=document.createElement("button"),verifyIT=document.createElement("button"),coverart=document.createElement("button"),verifyCover=document.createElement("button");
+        coverart.dataset.coverartToggle="";coverart.textContent="Attiva copertine online";
+        verifyCover.textContent="Verifica Cover Art Archive";
+        verifyCover.onclick=async()=>{
+            verifyCover.disabled=true;verifyStatus.textContent="Verifica Cover Art Archive in corso…";
+            try{const response=await api.library_enrichment_verify("coverart");verifyStatus.textContent=response.message;await pollEnrichment();}
+            catch(e){verifyStatus.textContent=e.message;}
+            finally{verifyCover.disabled=false;}
+        };
         itunes.dataset.itunesToggle="";itunes.textContent="Attiva iTunes";
         verifyIT.textContent="Verifica iTunes";
         verifyIT.onclick=async()=>{
@@ -772,9 +785,9 @@ function startMusicLibrary() {
             finally{verifyMB.disabled=false;}
         };
         online.dataset.onlineToggle="";online.textContent="Attiva MusicBrainz";pause.dataset.pauseToggle="";pause.textContent="Metti in pausa";retry.textContent="Riprova dati mancanti";
-        const changeAuto=async(paused,enabled,retryAll=false,itunesEnabled=null)=>{
+        const changeAuto=async(paused,enabled,retryAll=false,itunesEnabled=null,coverEnabled=null)=>{
             for(const b of autoControls.children)b.disabled=true;
-            try{renderEnrichment(await api.library_enrichment_configure(paused,enabled,retryAll,itunesEnabled));}
+            try{renderEnrichment(await api.library_enrichment_configure(paused,enabled,retryAll,itunesEnabled,coverEnabled));}
             catch(e){autoStatus.textContent=e.message;}
             finally{for(const b of autoControls.children)b.disabled=false;}
         };
@@ -783,8 +796,9 @@ function startMusicLibrary() {
         retry.onclick=()=>changeAuto(null,null,true);
         itunes.onclick=()=>changeAuto(null,null,false,!enrichmentState?.itunes);
         autoControls.style.flexWrap="wrap";
-        autoControls.append(online,verifyMB,itunes,verifyIT,pause,retry);
-        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,webButton,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,itunesStatus,autoControls,verifyStatus,close);
+        coverart.onclick=()=>changeAuto(null,null,false,null,!enrichmentState?.coverart);
+        autoControls.append(online,verifyMB,itunes,verifyIT,coverart,verifyCover,pause,retry);
+        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,webButton,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,itunesStatus,coverStatus,autoControls,verifyStatus,close);
         dialog.style.maxHeight="85vh";dialog.style.overflow="auto";
         if(enrichmentState)renderEnrichment(enrichmentState);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});

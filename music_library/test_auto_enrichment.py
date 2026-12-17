@@ -115,6 +115,83 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.assertEqual(state["itunes_failures"],1)
         self.assertNotIn("itunes",state["stages"])
 
+    def _cover_proposal(self,year=2026):
+        return {"track_id":self.track,"provider":"musicbrainz","external_id":"12345678-1234-1234-1234-123456789012",
+                "release_title":"Release","release_year":year,
+                "changes":[{"field":"label","current":"","proposed":"Label"}]}
+
+    @staticmethod
+    def _image():
+        from PIL import Image
+        output=io.BytesIO()
+        Image.new("RGB",(20,20),(20,30,40)).save(output,"PNG")
+        return output.getvalue()
+
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_online_cover_opt_in_reuses_metadata_match(self,analyze,cover):
+        self.provider.proposal.return_value=self._cover_proposal()
+        self.auto.coverart_provider=Mock()
+        self.auto.coverart_provider.front.return_value=self._image()
+        self.auto.run_once()
+        self.auto.coverart_provider.front.assert_not_called()
+        self.auto.configure(online=True,coverart=True)
+        self.auto.run_once()
+        self.assertEqual(self.provider.proposal.call_count,1)
+        self.assertEqual(self.auto.coverart_provider.front.call_count,1)
+        self.assertEqual(self.auto.snapshot()["stages"]["coverart"],{"updated":1})
+        with self.catalog.connect() as c:
+            source=c.execute("SELECT provider,external_id,cover FROM cover_art_sources WHERE track_id=?",(self.track,)).fetchone()
+            saved=c.execute("SELECT cover FROM imported_details WHERE track_id=?",(self.track,)).fetchone()[0]
+        self.assertEqual(source["provider"],"coverartarchive")
+        self.assertEqual(saved,source["cover"])
+        self.assertTrue((self.root/"covers"/saved).is_file())
+        self.auto.run_once()
+        self.assertEqual(self.auto.coverart_provider.front.call_count,1)
+
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_online_cover_rejects_different_year(self,analyze,cover):
+        with self.catalog.connect() as c:
+            c.execute("UPDATE tracks SET year=2025 WHERE id=?",(self.track,))
+        self.provider.proposal.return_value=self._cover_proposal()
+        self.auto.coverart_provider=Mock()
+        self.auto.configure(coverart=True)
+        self.auto.run_once()
+        self.auto.coverart_provider.front.assert_not_called()
+        self.assertEqual(self.auto.snapshot()["stages"]["coverart"],{"no_match":1})
+
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_cover_service_error_independent(self,analyze,cover):
+        from .coverart_provider import CoverArtUnavailable
+        self.provider.proposal.return_value=self._cover_proposal()
+        self.auto.coverart_provider=Mock()
+        self.auto.coverart_provider.front.side_effect=CoverArtUnavailable("HTTP 503")
+        self.auto.configure(online=True,coverart=True)
+        self.auto.run_once()
+        state=self.auto.snapshot()
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Label")
+        self.assertGreater(state["coverart_retry_seconds"],0)
+        self.assertEqual(state["retry_seconds"],0)
+        self.assertNotIn("coverart",state["stages"])
+
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_online_cover_does_not_replace_manual_cover(self,analyze,cover):
+        self.provider.proposal.return_value=self._cover_proposal()
+        self.auto.coverart_provider=Mock()
+        def assign_during_download(*args):
+            with self.catalog.connect() as c:
+                c.execute("INSERT INTO imported_details(track_id,cover) VALUES(?,?) ON CONFLICT(track_id) DO UPDATE SET cover=excluded.cover",(self.track,"manual.jpg"))
+            return self._image()
+        self.auto.coverart_provider.front.side_effect=assign_during_download
+        self.auto.configure(coverart=True)
+        self.auto.run_once()
+        with self.catalog.connect() as c:
+            self.assertEqual(c.execute("SELECT cover FROM imported_details WHERE track_id=?",(self.track,)).fetchone()[0],"manual.jpg")
+            self.assertFalse(c.execute("SELECT 1 FROM cover_art_sources WHERE track_id=?",(self.track,)).fetchone())
+
     def test_local_bpm_precedes_analysis(self):
         from music_analysis import ANALYSIS_VERSION
         with self.catalog.connect() as c:
