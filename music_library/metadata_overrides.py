@@ -1,13 +1,20 @@
 """Explicitly confirmed metadata, separate from extracted tags."""
 import json
+from uuid import UUID
 from .metadata_proposals import FIELDS
 
 def apply(catalog, proposal, fields):
-    if proposal.get("provider") != "discogs":
-        raise ValueError("Fonte non supportata")
+    provider = proposal.get("provider")
     identifier = str(proposal["external_id"])
-    if not identifier.isascii() or not identifier.isdecimal() or len(identifier)>12:
-        raise ValueError("Release non valida")
+    if provider == "discogs":
+        if not identifier.isascii() or not identifier.isdecimal() or len(identifier)>12:
+            raise ValueError("Release non valida")
+        source_url = "https://www.discogs.com/release/"+identifier
+    elif provider == "musicbrainz":
+        identifier = str(UUID(identifier))
+        source_url = "https://musicbrainz.org/release/"+identifier
+    else:
+        raise ValueError("Fonte non supportata")
     chosen = set(fields)
     changes = {x["field"]: x for x in proposal["changes"]}
     if not chosen <= set(FIELDS) or not chosen <= changes.keys():
@@ -39,7 +46,7 @@ def apply(catalog, proposal, fields):
                 VALUES(?,?,?,?,?,?) ON CONFLICT(track_id,field) DO UPDATE SET
                 value=excluded.value,provider=excluded.provider,external_id=excluded.external_id,
                 source_url=excluded.source_url,updated_at=CURRENT_TIMESTAMP""",
-                (proposal["track_id"],field,json.dumps(value,ensure_ascii=False),"discogs",identifier,"https://www.discogs.com/release/"+identifier))
+                (proposal["track_id"],field,json.dumps(value,ensure_ascii=False),provider,identifier,source_url))
     return {"updated":len(chosen)}
 
 

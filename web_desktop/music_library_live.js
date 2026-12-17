@@ -253,7 +253,10 @@ function startMusicLibrary() {
                             if (request === generation) await refresh(selected);
                         };
                         command("Cerca metadati su Discogs",()=>discogsLookup(track.id));
-                        command("Ripristina metadati Discogs",()=>discogsReset(track.id));
+                        command("Cerca release sul web",()=>api.library_web_search(track.id,"web"));
+                        command("Cerca su Beatport",()=>api.library_web_search(track.id,"beatport"));
+                        command("Cerca su Traxsource",()=>api.library_web_search(track.id,"traxsource"));
+                        command("Ripristina metadati online",()=>discogsReset(track.id));
                         command("Analizza brano",async()=>{await api.library_analysis_start([track.id]);monitorAnalysis();});
                         command("Analizza selezione ("+selection.size+")",async()=>{await api.library_analysis_start([...selection]);monitorAnalysis();},selection.size<2);
                         command("Annulla analisi",async()=>{await api.library_analysis_cancel();monitorAnalysis();});
@@ -482,6 +485,11 @@ function startMusicLibrary() {
             const releases=await api.discogs_search(trackId);
             if(!dialog.open)return;
             status.textContent=releases.length+" release trovate";
+            if(!releases.length){
+                status.textContent="Nessuna release trovata per questo brano.";
+                if(batch){outcome.noMatch=true;dialog.close();}
+                return;
+            }
             for(const release of releases){
                 const row=document.createElement("p");
                 row.append(button(String(release.release_display||release.title||release.external_id)+" · "+(release.year||"—"),()=>matches(release.external_id)));
@@ -536,22 +544,57 @@ function startMusicLibrary() {
                 finally{committing=false;for(const b of dialog.querySelectorAll("button"))b.disabled=false;}
             }));
         }
-        try{await search();}catch(e){status.textContent=e.message;outcome.error=true;}
+        try{await search();}catch(e){status.textContent=e.message;outcome.error=true;if(batch&&dialog.open)dialog.close();}
         return finished;
     }
     async function discogsRecover(ids){
-        let updated=0, fields=0, skipped=0, errors=0, processed=0;
+        let updated=0, fields=0, skipped=0, errors=0, noMatch=0, processed=0;
         for(const [index,id] of ids.entries()){
             const result=await discogsLookup(id,{index:index+1,total:ids.length});
             if(result.cancelled)break;
             processed++;
             if(result.updated){updated++;fields+=result.updated;}
             else if(result.error)errors++;
+            else if(result.noMatch)noMatch++;
             else skipped++;
         }
         await refreshFilterOptions();
         await refresh();
-        alert("Recupero Discogs: "+processed+"/"+ids.length+" brani esaminati, "+updated+" aggiornati ("+fields+" campi), "+skipped+" saltati, "+errors+" errori."+(processed<ids.length?" Recupero interrotto.":""));
+        alert("Recupero Discogs: "+processed+"/"+ids.length+" brani esaminati, "+updated+" aggiornati ("+fields+" campi), "+skipped+" saltati, "+noMatch+" senza risultati, "+errors+" errori."+(processed<ids.length?" Recupero interrotto.":""));
+    }
+    let enrichmentState=null,enrichmentRevision=null,pollingEnrichment=false;
+    const enrichmentButton=document.createElement("button");
+    enrichmentButton.textContent="Completamento automatico";
+    enrichmentButton.title="Stato e configurazione del completamento in background";
+    enrichmentButton.onclick=()=>discogsSettings();
+    function renderEnrichment(state){
+        enrichmentState=state;
+        const stage={cover:"Copertina locale",audio:"Analisi audio",musicbrainz:"MusicBrainz"};
+        const counts=state.counts||{};
+        enrichmentButton.textContent=state.paused?"Completamento in pausa":state.current?"Completamento · "+stage[state.current.stage]:"Completamento automatico";
+        enrichmentButton.title=(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori";
+        const dialog=document.querySelector('[data-library-dialog="discogs"]');
+        if(!dialog)return;
+        const status=dialog.querySelector("[data-enrichment-status]");
+        if(!status)return;
+        status.textContent=(state.paused?"In pausa":state.current?stage[state.current.stage]+": "+state.current.title:"In attesa di nuovi brani")+
+            " · "+(counts.updated||0)+" operazioni riuscite · "+(counts.no_match||0)+" senza dati · "+(counts.error||0)+" errori"+
+            (state.message?" · "+state.message:"")+(state.audio_available?"":" · Motori audio non disponibili");
+        dialog.querySelector("[data-online-toggle]").textContent=state.online?"Disattiva MusicBrainz":"Attiva MusicBrainz";
+        dialog.querySelector("[data-pause-toggle]").textContent=state.paused?"Riprendi":"Metti in pausa";
+    }
+    async function pollEnrichment(){
+        if(pollingEnrichment)return;
+        pollingEnrichment=true;
+        try{
+            const state=await api.library_enrichment_status();
+            renderEnrichment(state);
+            if(enrichmentRevision===null)enrichmentRevision=state.revision;
+            if(state.revision!==enrichmentRevision&&!importing&&!document.querySelector("dialog[open]")&&selection.size<=1){
+                await refreshFilterOptions();await refresh(selected);enrichmentRevision=state.revision;
+            }
+        }catch(e){console.error("Completamento automatico:",e);}
+        finally{pollingEnrichment=false;}
     }
     function discogsSettings(){
         const dialog=document.createElement("dialog");
@@ -593,9 +636,28 @@ function startMusicLibrary() {
         const hint=document.createElement("p");hint.textContent=ids.length?"Conferma i campi da aggiornare per ogni brano.":"Per recuperare metadati seleziona uno o più brani nella libreria, poi riapri queste impostazioni.";
         renderButtons();
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
-        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,close);
+        const autoTitle=document.createElement("h3");autoTitle.textContent="Completamento automatico della libreria";
+        const autoExplanation=document.createElement("p");autoExplanation.textContent="Copertine locali e BPM/tonalità mancanti vengono elaborati in background. MusicBrainz può ricercare release, etichetta e anno online, inviando artista e titolo.";
+        const autoStatus=document.createElement("p");autoStatus.dataset.enrichmentStatus="";autoStatus.setAttribute("role","status");
+        const autoControls=document.createElement("div");autoControls.className="actions";
+        const online=document.createElement("button"),pause=document.createElement("button"),retry=document.createElement("button");
+        online.dataset.onlineToggle="";online.textContent="Attiva MusicBrainz";pause.dataset.pauseToggle="";pause.textContent="Metti in pausa";retry.textContent="Riprova dati mancanti";
+        const changeAuto=async(paused,enabled,retryAll=false)=>{
+            for(const b of autoControls.children)b.disabled=true;
+            try{renderEnrichment(await api.library_enrichment_configure(paused,enabled,retryAll));}
+            catch(e){autoStatus.textContent=e.message;}
+            finally{for(const b of autoControls.children)b.disabled=false;}
+        };
+        online.onclick=()=>changeAuto(null,!enrichmentState?.online);
+        pause.onclick=()=>changeAuto(!enrichmentState?.paused,null);
+        retry.onclick=()=>changeAuto(null,null,true);
+        autoControls.append(online,pause,retry);
+        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,autoTitle,autoExplanation,autoStatus,autoControls,close);
+        dialog.style.maxHeight="85vh";dialog.style.overflow="auto";
+        if(enrichmentState)renderEnrichment(enrichmentState);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();update().catch(e=>status.textContent=e.message);
+        if(enrichmentState)renderEnrichment(enrichmentState);else pollEnrichment();
     }
     // The static design groups three SVGs inside a span and appends fake window controls.
     // Bind individual semantic buttons after the real bridge starts.
@@ -1056,6 +1118,9 @@ function startMusicLibrary() {
     }
     pollMonitor();
     setInterval(pollMonitor,5000);
+    el("nav").append(enrichmentButton);
+    pollEnrichment();
+    setInterval(pollEnrichment,5000);
     refresh();
 }
 prepareMusicLibrary();

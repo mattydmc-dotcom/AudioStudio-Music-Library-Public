@@ -67,6 +67,17 @@ class MetadataReaderTest(unittest.TestCase):
             path.write_bytes(frames[:-2])
             with self.assertRaises(ValueError):
                 read_metadata(path)
+    def test_release_organizer_cover_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); path=root/"01-artist-track.wav"
+            with wave.open(str(path),"wb") as w:
+                w.setparams((1,2,8000,0,"NONE","not compressed"))
+                w.writeframes(b"\0\0"*8000)
+            Image.new("RGB",(20,20),"blue").save(root/"00-artist-release-promo-2026-web.jpg")
+            self.assertIsNotNone(cache_cover(path,root/"cache"))
+            Image.new("RGB",(20,20),"red").save(root/"00-other-release.jpg")
+            self.assertIsNone(cache_cover(path,root/"cache"))
+
     def test_folder_cover_and_bad_audio(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); path=root/"test.wav"

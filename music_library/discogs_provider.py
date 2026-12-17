@@ -3,6 +3,7 @@ import json
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
+from .metadata_matching import split_title
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -26,8 +27,18 @@ class DiscogsProvider:
             raise ValueError("Limite non valido")
         if not artist.strip() and not title.strip():
             raise ValueError("Inserire artista o titolo")
-        params = urlencode({"type":"release","artist":artist.strip(),"track":title.strip(),"per_page":limit})
-        data = self._get("/database/search?"+params)
+        def lookup(artist_name, track_name):
+            params = {"type":"release","track":track_name,"per_page":limit}
+            if artist_name:
+                params["artist"] = artist_name
+            return self._get("/database/search?"+urlencode(params))
+        data = lookup(artist.strip(), title.strip())
+        if not data.get("results"):
+            base, _ = split_title(title)
+            if base and base != title.strip().casefold():
+                data = lookup(artist.strip(), base)
+            if not data.get("results") and base and artist.strip():
+                data = lookup("", base)
         results = []
         for item in data.get("results", [])[:limit]:
             if not isinstance(item,dict) or not isinstance(item.get("id"),int):

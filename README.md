@@ -30,6 +30,12 @@ I token Discogs sono inseriti dall'utente a runtime, non inclusi nel sorgente. I
 ## Metadati locali
 Il lettore TinyTag 2.1.2 (MIT) gestisce i tag e le copertine senza scrivere negli audio. I file AAC ADTS grezzi vengono letti mediante controllo dei frame, anche senza FFprobe; durata e frequenza sono quelle dichiarate dai frame (non una decodifica AAC completa). I campi assenti restano non valorizzati.
 
+## Completamento automatico
+
+All'avvio dell'app il lavoratore in background esamina i brani disponibili, inclusi quelli già catalogati e le nuove importazioni: cerca copertine locali mancanti e analizza BPM/tonalità mancanti con FFmpeg/FFprobe. I tag audio e le correzioni dell'utente hanno priorità. Non modifica i file audio. Gli esiti sono registrati nel catalogo per evitare di ripetere una ricerca ad ogni apertura; il comando Riprova dati mancanti azzera gli esiti.
+
+Per abilitare la ricerca online, scegliere Completamento automatico > Attiva MusicBrainz. L'app invia artista e titolo al servizio, limita le richieste e completa solo album, etichetta e anno mancanti quando titolo, versione, artista, durata e release corrispondono senza ambiguità. Le altre corrispondenze restano da verificare. La scelta è memorizzata nel catalogo; si può disattivare MusicBrainz o mettere in pausa il completamento, che termina l'operazione locale già in corso. Discogs resta disponibile per il confronto manuale. Le copertine remote non vengono ancora memorizzate; la ricerca web è esplicita e apre il browser.
+
 ## Stato della distribuzione
 La CI pubblica verifica il sorgente, compila una preview Windows x64, prepara uno ZIP portable sul runner e ne verifica l'avvio dopo l'estrazione, oltre a FFmpeg e FFprobe. **Lo ZIP eseguibile non viene caricato come artifact pubblico.**
 

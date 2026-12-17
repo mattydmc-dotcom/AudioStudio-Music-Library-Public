@@ -26,6 +26,39 @@ class DesktopBridge:
                                                    DATA / "music_library" / "covers")
         return self._music_monitor
 
+    def _enrichment(self):
+        from app_paths import DATA
+        from music_library.auto_enrichment import AutoEnrichment
+        if not hasattr(self, "_auto_enrichment"):
+            probe = next((str(p) for p in (ROOT / "Engine" / "ffprobe.exe", ROOT / "Engine" / "ffprobe") if p.is_file()), None) or shutil.which("ffprobe")
+            self._auto_enrichment = AutoEnrichment(self._library_api().model.catalog,
+                    DATA / "music_library" / "covers", resolve_ffmpeg(), probe)
+        return self._auto_enrichment
+
+    def library_enrichment_status(self):
+        return self._enrichment().snapshot()
+
+    def library_enrichment_configure(self, paused=None, online=None, retry=False):
+        return self._enrichment().configure(paused, online, retry)
+
+    def library_enrichment_close(self):
+        if hasattr(self, "_auto_enrichment"):
+            self._auto_enrichment.close()
+
+    def library_web_search(self, track_id, source="web"):
+        from urllib.parse import urlencode
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from music_library.metadata_overrides import effective
+        sites = {"web":"", "beatport":"site:beatport.com", "traxsource":"site:traxsource.com"}
+        if source not in sites:
+            raise ValueError("Fonte non valida")
+        row=effective(self._library_api().model.catalog,track_id)
+        query=" ".join(x for x in (row["artist"],row["title"],sites[source]) if x)
+        if not QDesktopServices.openUrl(QUrl("https://www.google.com/search?"+urlencode({"q":query}))):
+            raise RuntimeError("Impossibile aprire il browser")
+        return True
+
     def library_import_folder(self, root):
         return self._library_monitor().import_path(root)
 

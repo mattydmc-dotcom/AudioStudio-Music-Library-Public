@@ -55,6 +55,16 @@ class DiscogsTests(unittest.TestCase):
         session.clear()
         self.assertFalse(session.status()["verified"])
 
+    def test_search_fallback_on_zero_matches(self):
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request.full_url)
+            return io.BytesIO(json.dumps({"results":[] if len(calls)<3 else [{"id":123,"title":"Artist - Release"}]}).encode())
+        result=DiscogsProvider("test",opener).search("Artist","Track (Extended Mix)")
+        self.assertEqual(result[0]["external_id"],"123")
+        self.assertEqual(len(calls),3)
+        self.assertNotIn("artist=",calls[-1])
+
     def test_invalid_id(self):
         with self.assertRaises(ValueError):
             DiscogsProvider("test").release("../identity")

@@ -30,6 +30,14 @@ def candidates(path):
             if item.stem.casefold() == stem and item.suffix.lower() in (".jpg", ".jpeg", ".png") and not item.is_symlink() and item.is_file() and item.stat().st_size <= MAX_BYTES:
                 with item.open("rb") as stream:
                     yield stream.read(MAX_BYTES + 1)
+    # AudioStudio Release Organizer names the cover 00-artist-release-... .
+    # Only use a unique candidate; folders with several covers need review.
+    numbered = [item for item in files if item.name.startswith(("00-", "00_"))
+                and item.suffix.lower() in (".jpg", ".jpeg", ".png")
+                and not item.is_symlink() and item.is_file() and item.stat().st_size <= MAX_BYTES]
+    if len(numbered) == 1:
+        with numbered[0].open("rb") as stream:
+            yield stream.read(MAX_BYTES + 1)
 
 def cache_cover(path, cache_dir):
     cache_dir = Path(cache_dir)
