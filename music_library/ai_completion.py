@@ -63,7 +63,14 @@ class AICompletion:
                 raise RuntimeError("Analisi interrotta")
             saved = []
             if auto_label and not report.get("ai_error") and not report.get("rejected"):
-                safe = [p for p in report["proposals"] if p["field"] == "label" and p.get("corroborated") is True]
+                # Label aliases have their own stricter matcher. Other fields
+                # require independent source domains and a unique AI-selected value.
+                safe = [p for p in report["proposals"]
+                        if p["field"] in fields
+                        and (p.get("corroborated") is True if p["field"] == "label"
+                             else len(set(p.get("domains", []))) >= 2
+                             and p.get("support_count", 0) >= 2)
+                        and not any(c["field"] == p["field"] for c in report["conflicts"])]
                 if safe:
                     self._apply(track_id, row, safe)
                     saved = safe
