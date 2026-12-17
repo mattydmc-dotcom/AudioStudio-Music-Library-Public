@@ -32,14 +32,15 @@ class DesktopBridge:
         if not hasattr(self, "_auto_enrichment"):
             probe = next((str(p) for p in (ROOT / "Engine" / "ffprobe.exe", ROOT / "Engine" / "ffprobe") if p.is_file()), None) or shutil.which("ffprobe")
             self._auto_enrichment = AutoEnrichment(self._library_api().model.catalog,
-                    DATA / "music_library" / "covers", resolve_ffmpeg(), probe, web_session=self._web_session())
+                    DATA / "music_library" / "covers", resolve_ffmpeg(), probe, web_session=self._web_session(),
+                    ai_completion=self._ai_completion_service())
         return self._auto_enrichment
 
     def library_enrichment_status(self):
         return self._enrichment().snapshot()
 
-    def library_scan_start(self):
-        return self._enrichment().scan_start()
+    def library_scan_start(self, use_ai=False, ai_limit=10):
+        return self._enrichment().scan_start(use_ai,ai_limit)
 
     def library_scan_status(self):
         return self._enrichment().scan_status()
@@ -137,6 +138,9 @@ class DesktopBridge:
 
     def library_ai_find(self, track_id, auto_label=False):
         return self._ai_completion_service().find(track_id, auto_label)
+
+    def library_ai_pending(self, track_id):
+        return self._ai_completion_service().pending(track_id)
 
     def library_ai_confirm(self, track_id, review_id, ids):
         return self._ai_completion_service().confirm(track_id, review_id, ids)

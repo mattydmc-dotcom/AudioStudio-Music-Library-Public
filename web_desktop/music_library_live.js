@@ -691,6 +691,8 @@ function startMusicLibrary() {
             await readState();
             const pending=await api.library_web_pending(trackId);
             if(dialog.open&&pending.results.length)showResults(pending,"Ricerca in background: ");
+            const aiPending=await api.library_ai_pending(trackId);
+            if(dialog.open&&aiPending)showAICompletion(aiPending);
         }catch(e){status.textContent=e.message;}
         finally{busy=false;render();}
     }
@@ -923,9 +925,12 @@ function startMusicLibrary() {
         web.textContent="Ricerca web / prova AI";web.onclick=()=>{dialog.close();webQueueSettings();};
         close.textContent="Chiudi";close.onclick=()=>dialog.close();
         controls.append(start,pause,sources,web,close);
+        const useAI=document.createElement("input");useAI.type="checkbox";
+        const aiOption=document.createElement("label");aiOption.style.display="block";
+        aiOption.append(useAI,document.createTextNode(" Usa anche l’AI locale e la ricerca web per i dati mancanti (massimo 10 richieste per analisi; salva solo dati verificati)"));
         let busy=false,polling=false,state=null,timer,reviewKey="";
         const fields={artist:"Artista",title:"Titolo",album:"Release",label:"Etichetta",genre:"Genere",year:"Anno",cover:"Copertina",bpm:"BPM",key:"Tonalità"};
-        const names={cover:"Copertine locali",audio:"BPM e tonalità locali",musicbrainz:"MusicBrainz",itunes:"iTunes",coverart:"Cover Art Archive",web:"Ricerca web"};
+        const names={cover:"Copertine locali",audio:"BPM e tonalità locali",musicbrainz:"MusicBrainz",itunes:"iTunes",coverart:"Cover Art Archive",web:"Ricerca web",ai:"AI locale e ricerca web"};
         function render(){
             if(!state)return;
             summary.textContent="Brani in libreria: "+state.total+"\nGià completi, ignorati: "+state.skipped+"\nDa analizzare: "+state.targets+"\nNon disponibili: "+state.unavailable
@@ -937,15 +942,23 @@ function startMusicLibrary() {
                 +"\nFonti abilitate: "+state.stages.map(x=>names[x]).join(", ")+"."
                 +Object.entries(state.deferred_sources||{}).map(([source,reason])=>"\n"+(names[source]||source)+" sospesa: "+reason).join("")
                 +(Object.keys(state.deferred_sources||{}).length?"\nLe altre fonti proseguono. I dati non recuperati restano da verificare; puoi riprovare al termine.":"")
-                +"\nLa ricerca web a crediti e l'AI sperimentale si avviano separatamente.";
+                +(state.ai_limit?"\nBrani esaminati con AI: "+state.ai_processed+"/"+state.ai_limit:"\nL’AI a crediti è facoltativa.");
             detail.style.whiteSpace="pre-line";
             start.textContent=state.active?"Analisi avviata":state.started?(Object.keys(state.deferred_sources||{}).length?"Riprova fonti e dati mancanti":"Riprova dati mancanti"):"Avvia analisi";
             start.disabled=busy||state.active||(!state.started&&!state.targets);
             pause.textContent=state.paused?"Riprendi":"Metti in pausa";
             pause.disabled=busy||!state.active;
-            const key=JSON.stringify(state.review||[]);
+            useAI.disabled=busy||state.active;
+            const key=JSON.stringify([state.review||[],state.ai_review||[]]);
             if(key!==reviewKey){
                 reviewKey=key;review.replaceChildren();
+                if(state.ai_review?.length){
+                    const heading=document.createElement("h4");heading.textContent="Risultati AI da confermare";review.append(heading);
+                    for(const item of state.ai_review){
+                        const p=document.createElement("p");p.append(document.createTextNode(item.title+" · "+item.conflicts+" incongruenze, "+item.proposals+" proposte "));
+                        const b=document.createElement("button");b.textContent="Apri risultati AI";b.onclick=()=>{dialog.close();webLookup(item.id);};p.append(b);review.append(p);
+                    }
+                }
                 if(state.review?.length){
                     const heading=document.createElement("h4");heading.textContent="Da verificare (primi "+state.review.length+")";review.append(heading);
                     for(const item of state.review){
@@ -973,11 +986,11 @@ function startMusicLibrary() {
             catch(e){error=e.message;}
             finally{busy=false;if(dialog.open){render();if(error)detail.textContent=error;else await update();}}
         }
-        start.onclick=()=>action(()=>api.library_scan_start());
+        start.onclick=()=>action(()=>api.library_scan_start(useAI.checked,10));
         pause.onclick=()=>action(async()=>{await api.library_enrichment_configure(!state.paused,null,false,null,null);return api.library_scan_status();});
         start.textContent="Avvia analisi";start.disabled=pause.disabled=true;progress.hidden=true;
         summary.textContent="Controllo della libreria…";
-        dialog.append(title,explanation,summary,progress,detail,controls,review);
+        dialog.append(title,explanation,aiOption,summary,progress,detail,controls,review);
         dialog.addEventListener("close",()=>{clearInterval(timer);dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();update();
         timer=setInterval(update,2000);

@@ -185,5 +185,72 @@ class ScanTests(unittest.TestCase):
         state=self.auto.scan_status()
         self.assertEqual((state["pending"],state["changed"],state["completed"]),(0,1,0))
 
+    def enable_ai(self):
+        self.auto.web_session.configure("test","serpapi")
+        self.auto.ai_completion=Mock()
+        self.auto.ai_completion.ai.status.return_value={"engine":True,"model":True}
+        self.auto.ai_completion.find.return_value={"saved":[],"proposals":[],"conflicts":[]}
+
+    def test_ai_scan_is_opt_in(self):
+        self.enable_ai()
+        self.track("Partial","label")
+        self.auto.scan_start()
+        self.auto.run_once()
+        self.auto.ai_completion.find.assert_not_called()
+
+    def test_ai_batch_limit_and_next_batch_advances(self):
+        self.enable_ai()
+        self.track("Complete")
+        first=self.track("First","label")
+        second=self.track("Second","label")
+        state=self.auto.scan_start(True,1)
+        self.assertIn("ai",state["stages"])
+        self.assertTrue(state["active"])
+        self.auto.run_once()
+        state=self.auto.scan_status()
+        self.assertEqual(state["ai_processed"],1)
+        self.assertFalse(state["active"])
+        self.assertIn("ai",state["deferred_sources"])
+        self.assertEqual(self.auto.ai_completion.find.call_args.args[:2],(first,True))
+        self.auto.scan_start(True,1)
+        self.auto.run_once()
+        self.assertEqual(self.auto.ai_completion.find.call_args.args[:2],(second,True))
+
+    def test_ai_scan_skips_audio_only_and_new_import(self):
+        self.enable_ai()
+        self.track("BPM","bpm")
+        target=self.track("Partial","label")
+        self.auto.scan_start(True,10)
+        self.track("New","label")
+        with patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128}):
+            self.auto.run_once()
+            self.auto.ai_completion.find.assert_not_called()
+            self.auto.run_once()
+        self.auto.ai_completion.find.assert_called_once()
+        self.assertEqual(self.auto.ai_completion.find.call_args.args[0],target)
+
+    def test_ai_conflict_review_retained_and_service_failure_deferred(self):
+        self.enable_ai()
+        first=self.track("First","label")
+        self.track("Second","label")
+        self.auto.ai_completion.find.side_effect=[{"saved":[],"proposals":[{}],"conflicts":[{}]},RuntimeError("offline")]
+        self.auto.scan_start(True,10)
+        self.auto.run_once()
+        self.assertEqual(self.auto.scan_status()["ai_review"],[{"id":first,"title":"First","conflicts":1,"proposals":1}])
+        self.auto.run_once()
+        state=self.auto.scan_status()
+        self.assertFalse(state["active"])
+        self.assertIn("ai",state["deferred_sources"])
+
+    def test_ai_requires_configured_model_and_quota(self):
+        self.track("Partial","label")
+        with self.assertRaises(RuntimeError):
+            self.auto.scan_start(True)
+        self.enable_ai()
+        self.auto.ai_completion.ai.status.return_value={"engine":True,"model":False}
+        with self.assertRaises(RuntimeError):
+            self.auto.scan_start(True)
+        self.auto.ai_completion.find.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

@@ -21,6 +21,9 @@ STAGES = {
     "musicbrainz": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.label='' OR t.year IS NULL))",
     "coverart": "(t.artist<>'' AND t.title<>'' AND (d.cover IS NULL OR d.cover=''))",
     "itunes": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.year IS NULL))",
+    "ai": "(TRIM(COALESCE(t.artist,''))<>'' AND TRIM(COALESCE(t.title,''))<>'' AND "
+          "(TRIM(COALESCE(t.album,''))='' OR TRIM(COALESCE(t.label,''))='' OR "
+          "TRIM(COALESCE(t.genre,''))='' OR t.year IS NULL OR d.cover IS NULL OR d.cover=''))",
 }
 
 # Count complete tracks against the effective catalog, including user corrections.
@@ -30,6 +33,7 @@ MISSING = "(" + " OR ".join([STAGES["cover"], STAGES["audio"],
 PREFERRED = (" LEFT JOIN locations l ON l.id=(SELECT id FROM locations "
              "WHERE track_id=t.id AND available=1 ORDER BY id LIMIT 1)")
 SCAN_STAGES = ("cover", "audio", "musicbrainz", "coverart", "itunes")
+AI_BATCH_LIMIT = 10
 # A manual sweep must never wait indefinitely for a failed provider.
 # Background mode allows one additional attempt after a cooldown.
 NETWORK_STAGES = {
@@ -39,13 +43,19 @@ NETWORK_STAGES = {
 }
 
 class AutoEnrichment:
-    def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None, web_session=None):
+    def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None, web_session=None, ai_completion=None):
         self.catalog, self.cache_dir = catalog, Path(cache_dir)
         self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
         self.provider = provider or MusicBrainzProvider()
         self.itunes_provider = itunes_provider or ITunesProvider()
         self.coverart_provider=coverart_provider or CoverArtProvider()
         self.web_session=web_session or WebSearchSession()
+        self.ai_completion=ai_completion
+        self._scan_ai_enabled=False
+        self._scan_ai_limit=0
+        self._scan_ai_processed=0
+        self._scan_ai_review=[]
+        self._scan_ai_deferred=""
         self._stop, self._wake = Event(), Event()
         self._lock = Lock()
         self._scan_lock = Lock()
@@ -136,7 +146,9 @@ class AutoEnrichment:
             self._reset_source_locked(stage)
 
     def _scan_stages(self, settings):
-        return [stage for stage in SCAN_STAGES if
+        with self._lock:
+            use_ai=self._scan_ai_enabled
+        return [stage for stage in SCAN_STAGES + (("ai",) if use_ai else ()) if
                 (stage!="audio" or self.ffmpeg and self.ffprobe) and
                 (stage!="musicbrainz" or settings["online"]) and
                 (stage!="itunes" or settings["itunes"]) and
@@ -149,14 +161,33 @@ class AutoEnrichment:
         return {"total":row["total"], "skipped":row["total"]-row["incomplete"],
                 "targets":row["incomplete"]-row["unavailable"], "unavailable":row["unavailable"]}
 
-    def scan_start(self):
+    def scan_start(self, use_ai=False, ai_limit=AI_BATCH_LIMIT):
         """Retry only missing fields, through the existing single completion worker."""
+        if type(use_ai) is not bool or type(ai_limit) is not int or not 1<=ai_limit<=AI_BATCH_LIMIT:
+            raise ValueError("Limite analisi AI non valido")
         with self._scan_lock:
             if self._scan is not None and self._scan.get("active"):
                 existing=self._scan_status_locked()
                 if existing["active"]:
                     return existing
-            stages=self._scan_stages(self.settings())
+            if use_ai:
+                status=self.web_session.status()
+                if not status["configured"] or status["remaining"]<=0:
+                    raise RuntimeError("Configura la ricerca web e verifica i crediti prima di avviare l'AI.")
+                if status.get("background_remaining") or status.get("background_inflight"):
+                    raise RuntimeError("Interrompi prima la ricerca web di prova.")
+                ai_state=self.ai_completion.ai.status() if self.ai_completion else {}
+                if not ai_state.get("engine") or not ai_state.get("model"):
+                    raise RuntimeError("Configura prima motore e modello AI locali.")
+                ai_limit=min(ai_limit,status["remaining"])
+            with self._lock:
+                self._scan_ai_enabled=use_ai
+                self._scan_ai_limit=ai_limit if use_ai else 0
+                self._scan_ai_processed=0
+                self._scan_ai_review=[]
+                self._scan_ai_deferred=""
+            # Keep AI attempts across repeated batches to avoid spending credits twice.
+            stages=[stage for stage in self._scan_stages(self.settings()) if stage!="ai"]
             with self.catalog.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
                 totals=self._scan_totals(c)
@@ -190,12 +221,14 @@ class AutoEnrichment:
         enabled=self._scan_stages(settings)
         with self._lock:
             deferred={stage:message for stage,message in self._suspended.items() if stage in enabled}
+            if "ai" in enabled and self._scan_ai_deferred:
+                deferred["ai"]=self._scan_ai_deferred
         stages=[stage for stage in enabled if stage not in deferred]
         if self._scan is None:
             with self.catalog.connect() as c:
                 totals=self._scan_totals(c)
             return {**totals,"started":False,"active":False,"paused":settings["paused"],
-                    "stages":enabled,"deferred_sources":deferred,"pending":0,"completed":0,"unresolved":0,"changed":0,"errors":0,"review":[]}
+                    "ai_limit":0,"ai_processed":0,"ai_review":[],"stages":enabled,"deferred_sources":deferred,"pending":0,"completed":0,"unresolved":0,"changed":0,"errors":0,"review":[]}
         if self._scan["active"]:
             # Deferred sources are not reported as successfully completed. Their
             # still-missing fields move to review once other usable stages finish.
@@ -224,18 +257,22 @@ class AutoEnrichment:
                 review=[{"id":r["id"],"artist":r["artist"],"title":r["title"],
                          "missing":[field for field in missing_fields if is_missing(r["missing_"+field])]} for r in review]
             count=self._scan["targets"]
+            with self._lock:
+                ai_inflight=bool(self._current and self._current["stage"]=="ai")
             self._scan.update(completed=row["complete"],pending=row["pending"],
                               unresolved=row["present"]-row["complete"]-row["pending"],
                               changed=count-row["present"],errors=row["errors"],
-                              active=bool(row["pending"]),review=review,deferred_sources=deferred)
+                              active=bool(row["pending"]) or ai_inflight,review=review,deferred_sources=deferred)
         with self._lock:
             if not self._scan["active"]:
                 self._manual_running=False
             current=self._current
+            ai_info={"ai_limit":self._scan_ai_limit,"ai_processed":self._scan_ai_processed,
+                     "ai_review":list(self._scan_ai_review)}
             retry=max(0,int(max(self._net_retry if settings["online"] else 0,
                                 self._itunes_retry if settings["itunes"] else 0,
                                 self._coverart_retry if settings["coverart"] else 0)-time.monotonic()+.999))
-        return {**self._scan,"started":True,"paused":settings["paused"],"stages":enabled,
+        return {**self._scan,**ai_info,"started":True,"paused":settings["paused"],"stages":enabled,
                 "current":current if self._scan["active"] else None,
                 "retry_seconds":retry if self._scan["active"] else 0}
 
@@ -243,6 +280,9 @@ class AutoEnrichment:
         settings = self.settings()
         with self._lock:
             suspended=stage in self._suspended
+            if stage=="ai":
+                return (self._manual_running and self._scan_ai_enabled and not self._scan_ai_deferred
+                        and not self._stop.is_set() and not settings["paused"])
         return not suspended and not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"]) and (stage!="coverart" or settings["coverart"]) and (stage!="web" or self.web_session.background_active())
 
     def _pick(self, stage):
@@ -252,6 +292,7 @@ class AutoEnrichment:
                " WHERE l.digest IS NOT NULL AND "+STAGES[stage]+
                (" AND EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover')" if stage=="coverart" else "")+
                " AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage=?)"+
+               (" AND EXISTS (SELECT 1 FROM enrichment_scan_targets q WHERE q.track_id=t.id AND q.digest=l.digest)" if stage=="ai" else "")+
                (" AND t.id NOT IN ("+",".join("?" for _ in seen)+")" if seen else "")+
                " ORDER BY l.id LIMIT 1")
         with self.catalog.connect() as c:
@@ -424,9 +465,49 @@ class AutoEnrichment:
         self._wake.set()
         return {"verified":True,"message":"Connessione "+names[source]+" verificata."}
 
+    def _run_ai_track(self,row):
+        status=self.web_session.status()
+        if not status["configured"] or status["remaining"]<=0:
+            with self._lock:
+                self._scan_ai_deferred="Ricerca web non configurata o crediti esauriti."
+            return None
+        if status.get("background_remaining") or status.get("background_inflight"):
+            with self._lock:
+                self._scan_ai_deferred="Ricerca web di prova in corso; riprova al termine."
+            return None
+        with self._lock:
+            if self._scan_ai_processed>=self._scan_ai_limit:
+                self._scan_ai_deferred="Limite richieste AI della scansione raggiunto."
+                return None
+        def stopped():
+            if self._stop.is_set():return True
+            with self.catalog.connect() as c:
+                return not c.execute("SELECT 1 FROM locations WHERE track_id=? AND digest=? AND path=? AND available=1",
+                                     (row["id"],row["digest"],row["path"])).fetchone()
+        try:
+            report=self.ai_completion.find(row["id"],True,stopped=stopped)
+        except (RuntimeError, ValueError, OSError):
+            with self._lock:
+                self._scan_ai_deferred="AI locale o ricerca web non disponibile; riprova dopo la verifica."
+            return None
+        if stopped():return None
+        with self._lock:
+            if not report.get("complete"):
+                self._scan_ai_processed+=1
+            if report.get("proposals") or report.get("conflicts"):
+                self._scan_ai_review.append({"id":row["id"],"title":row["title"],
+                                             "conflicts":len(report.get("conflicts",[])),
+                                             "proposals":len(report.get("proposals",[]))})
+            if self._scan_ai_processed>=self._scan_ai_limit:
+                self._scan_ai_deferred="Limite richieste AI della scansione raggiunto."
+        return bool(report.get("saved") or report.get("cover_saved"))
+
     def run_once(self):
         worked=False
         for stage in STAGES:
+            # Exhaust local and already-enabled catalog work before spending AI web credits.
+            if stage=="ai" and worked:
+                continue
             if not self._active(stage) or (stage=="audio" and not (self.ffmpeg and self.ffprobe)) or (stage=="musicbrainz" and time.monotonic()<self._net_retry) or (stage=="itunes" and time.monotonic()<self._itunes_retry) or (stage=="coverart" and time.monotonic()<self._coverart_retry):
                 continue
             row=self._pick(stage)
@@ -466,6 +547,8 @@ class AutoEnrichment:
                     updated=None  # web attempts are session-local; only confirmed metadata persists
                 elif stage=="coverart":
                     updated=self._online_cover(row)
+                elif stage=="ai":
+                    updated=self._run_ai_track(row)
                 else:
                     updated=self._online(row,stage)
                 if updated is not None:
@@ -482,6 +565,8 @@ class AutoEnrichment:
                 # block all following tracks in the queue.
                 if stage=="web":
                     self.web_session.background_stop()
+                elif stage=="ai":
+                    with self._lock:self._scan_ai_deferred="Errore AI; riprova dopo la verifica."
                 else:
                     self._mark(row,stage,"error")
                 with self._lock:

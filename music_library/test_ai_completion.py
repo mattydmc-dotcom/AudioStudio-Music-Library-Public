@@ -187,3 +187,25 @@ class AICompletionTests(unittest.TestCase):
         report = self.service.find(self.track,True)
         self.assertIn("cover_status",report)
         self.assertEqual([p["field"] for p in report["saved"]],["label"])
+
+    def test_review_cache_keeps_results_across_tracks_without_new_search(self):
+        local,_=demo_data()
+        other=self.catalog.add_track(local["title"],Path("second.mp3"),artist=local["artist"],digest="second")
+        first=self.service.find(self.track)
+        second=self.service.find(other)
+        self.assertEqual(self.service.pending(self.track)["review_id"],first["review_id"])
+        self.assertEqual(self.service.pending(other)["review_id"],second["review_id"])
+        self.assertEqual(self.web.search.call_count,2)
+        self.service.confirm(self.track,first["review_id"],[p["id"] for p in first["proposals"]])
+        self.assertIsNone(self.service.pending(self.track))
+        self.assertEqual(self.service.pending(other)["review_id"],second["review_id"])
+
+    def test_cancel_does_not_discard_other_tracks_completed_reviews(self):
+        local,_=demo_data()
+        other=self.catalog.add_track(local["title"],Path("second.mp3"),artist=local["artist"],digest="second")
+        first=self.service.find(self.track)
+        self.service.find(other)
+        self.service.cancel()
+        self.assertIsNone(self.service.pending(other))
+        self.assertEqual(self.service.pending(self.track)["review_id"],first["review_id"])
+        self.assertEqual(self.service.confirm(self.track,first["review_id"],[p["id"] for p in first["proposals"]]),{"updated":3})

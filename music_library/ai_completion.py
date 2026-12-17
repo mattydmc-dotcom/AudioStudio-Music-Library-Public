@@ -1,5 +1,6 @@
 """One real search and a grounded, session-only AI review. No audio file writes."""
 from copy import deepcopy
+from collections import OrderedDict
 from threading import Lock, Event
 from uuid import uuid4
 
@@ -12,11 +13,23 @@ class AICompletion:
         self.artwork = artwork
         self._lock = Lock()
         self._cancel = Event()
-        self._pending = None
+        self._pending_lock = Lock()
+        self._pending = OrderedDict()
+        self._active_track = None
+        self._last_track = None
 
     def cancel(self):
         self._cancel.set()
         self.ai.cancel()
+        with self._pending_lock:
+            track_id = self._active_track or self._last_track
+            if track_id:
+                self._pending.pop(track_id, None)
+
+    def pending(self, track_id):
+        with self._pending_lock:
+            entry = self._pending.get(track_id)
+            return deepcopy(entry[3]) if entry else None
 
     def _apply(self, track_id, row, options):
         changes = []
@@ -38,14 +51,20 @@ class AICompletion:
             "identity": {f: row[f] for f in ("artist", "title", "album", "duration")},
             "changes": changes}, [c["field"] for c in changes])
 
-    def find(self, track_id, auto_label=False):
+    def find(self, track_id, auto_label=False, stopped=None):
         if type(auto_label) is not bool:
             raise ValueError("Autorizzazione non valida")
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Analisi AI già in corso")
         try:
             self._cancel.clear()
-            self._pending = None
+            with self._pending_lock:
+                self._pending.pop(track_id, None)
+                self._active_track = track_id
+            def cancelled():
+                return self._cancel.is_set() or bool(stopped and stopped())
+            if cancelled():
+                raise RuntimeError("Analisi interrotta")
             row = effective(self.catalog, track_id)
             missing = web_missing(self.catalog, track_id)
             fields = [f for f in WEB_FIELDS if is_missing(row.get(f))]
@@ -55,12 +74,12 @@ class AICompletion:
             if not state["engine"] or not state["model"]:
                 raise RuntimeError("Configura prima il motore e il modello AI locali")
             response = self.web.search(row["artist"], row["title"], row.get("album") or "")
-            if self._cancel.is_set():
+            if cancelled():
                 raise RuntimeError("Analisi interrotta")
             if not response["results"]:
                 return {"no_results": True, "saved": [], "remaining": response["remaining"]}
             report = self.ai.review(row, response["results"], fields, missing["missing_cover"])
-            if self._cancel.is_set():
+            if cancelled():
                 raise RuntimeError("Analisi interrotta")
             saved = []
             if auto_label and not report.get("ai_error") and not report.get("rejected"):
@@ -88,7 +107,7 @@ class AICompletion:
                     report["cover_status"] = "Copertina non modificata: release da verificare."
                 else:
                     try:
-                        artwork = self.artwork.recover(track_id, report.get("cover_candidate"), self._cancel.is_set)
+                        artwork = self.artwork.recover(track_id, report.get("cover_candidate"), cancelled)
                         if artwork.get("updated"):
                             report["cover_saved"] = artwork
                             report["cover_candidate"] = None
@@ -100,22 +119,34 @@ class AICompletion:
             # Only IDs stored in the backend for this exact review can be applied.
             options = report["proposals"] + [p for conflict in report["conflicts"] for p in conflict["options"]]
             review_id = uuid4().hex
-            self._pending = (review_id, track_id, row, {p["id"]: p for p in options})
-            return deepcopy({**report, "review_id": review_id, "saved": saved,
-                             "remaining": response["remaining"], "read_only": False})
+            result = {**report, "review_id": review_id, "saved": saved,
+                      "remaining": response["remaining"], "read_only": False}
+            if not cancelled():
+                with self._pending_lock:
+                    if not self._cancel.is_set():
+                        self._pending[track_id] = (review_id, row, {p["id"]: p for p in options}, deepcopy(result))
+                        self._last_track = track_id
+                    while len(self._pending)>50:
+                        self._pending.popitem(last=False)
+            return deepcopy(result)
         finally:
+            with self._pending_lock:
+                self._active_track = None
             self._lock.release()
 
     def confirm(self, track_id, review_id, ids):
         with self._lock:
-            if self._cancel.is_set() or not self._pending or self._pending[:2] != (review_id, track_id):
+            with self._pending_lock:
+                entry = self._pending.get(track_id)
+            if not entry or entry[0] != review_id:
                 raise ValueError("Risultati scaduti: ripeti la ricerca")
-            _, _, row, candidates = self._pending
+            _, row, candidates, _ = entry
             if not isinstance(ids, list) or not ids or any(type(i) is not int or i not in candidates for i in ids):
                 raise ValueError("Selezione non valida")
             options = [candidates[i] for i in ids]
             if len({p["field"] for p in options}) != len(options):
                 raise ValueError("Scegli una sola opzione per ogni campo")
             result = self._apply(track_id, row, options)
-            self._pending = None
+            with self._pending_lock:
+                self._pending.pop(track_id, None)
             return result
