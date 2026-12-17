@@ -192,6 +192,33 @@ class AutoEnrichmentTests(unittest.TestCase):
             self.assertEqual(c.execute("SELECT cover FROM imported_details WHERE track_id=?",(self.track,)).fetchone()[0],"manual.jpg")
             self.assertFalse(c.execute("SELECT 1 FROM cover_art_sources WHERE track_id=?",(self.track,)).fetchone())
 
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_web_discovery_opt_in_before_musicbrainz_never_updates_tags(self,analyze,cover):
+        from .web_search_provider import WebSearchSession
+        import json
+        order=[]
+        def opener(request,timeout):
+            order.append("web")
+            return io.BytesIO(json.dumps({"organic_results":[{"title":"Track","link":"https://www.beatport.com/track/track/123","snippet":"Label"}]}).encode())
+        self.auto.web_session=WebSearchSession(opener)
+        self.auto.web_session.configure("test","serpapi")
+        self.auto.run_once()
+        self.assertEqual(order,[])
+        self.auto.web_session.background_start(1)
+        def mb(local):
+            order.append("musicbrainz")
+            return None
+        self.provider.proposal.side_effect=mb
+        self.auto.configure(online=True)
+        self.auto.run_once()
+        self.assertEqual(order,["web","musicbrainz"])
+        self.assertEqual(self.auto.snapshot()["web"]["pending_count"],1)
+        self.assertFalse(effective(self.catalog,self.track)["label"])
+        self.assertNotIn("web",self.auto.snapshot()["stages"])
+        self.auto.run_once()
+        self.assertEqual(order,["web","musicbrainz"])
+
     def test_local_bpm_precedes_analysis(self):
         from music_analysis import ANALYSIS_VERSION
         with self.catalog.connect() as c:

@@ -55,6 +55,61 @@ class WebSearchTests(unittest.TestCase):
             s.search("Artist","Track")
         self.assertEqual(len(calls),1)
 
+    def test_serpapi_test_batch_priority_and_session_only(self):
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            self.assertEqual(request.host,"serpapi.com")
+            self.assertEqual(timeout,12)
+            q=parse_qs(urlsplit(request.full_url).query)
+            self.assertEqual(q["engine"],["google"])
+            self.assertEqual(q["api_key"],["private-key"])
+            self.assertIn("Extended Mix",q["q"][0])
+            return io.BytesIO(json.dumps({"organic_results":[
+                {"title":"General","link":"https://example.com/release","snippet":"Release"},
+                {"title":"Artist","link":"https://www.beatport.com/artist/artist/1","snippet":"Artist"},
+                {"title":"Track","link":"https://www.beatport.com/track/track/1","snippet":"Label"},
+                {"title":"Unsafe","link":"file:///x"}
+            ]}).encode())
+        s=WebSearchSession(opener)
+        s.configure("private-key","serpapi")
+        self.assertFalse(s.background_active())
+        with self.assertRaises(ValueError):
+            s.background_start(11)
+        s.background_start(2)
+        self.assertTrue(s.background_search("a","Artist","Track (Extended Mix)"))
+        self.assertIsNone(s.background_search("a","Artist","Track (Extended Mix)"))
+        self.assertTrue(s.background_search("b","Artist","Track (Extended Mix)"))
+        self.assertFalse(s.background_active())
+        self.assertIsNone(s.background_search("c","Artist","Track (Extended Mix)"))
+        self.assertEqual(len(calls),2)
+        self.assertEqual(s.status()["pending_count"],2)
+        result=s.pending("a","Artist","Track (Extended Mix)")
+        self.assertEqual([x["title"] for x in result["results"]],["Track","Artist","General"])
+        self.assertEqual(s.pending("a","Wrong Artist","Track (Extended Mix)")["results"],[])
+        self.assertNotIn("private-key",str(result))
+        s.dismiss("a")
+        self.assertEqual(s.status()["pending_count"],1)
+        s.configure("","serpapi")
+        self.assertEqual(s.status()["pending_count"],0)
+        self.assertEqual(s.status()["remaining"],48)
+
+    def test_failed_background_stops_without_retry(self):
+        calls=[]
+        def opener(request,timeout):
+            calls.append(1)
+            raise HTTPError(request.full_url,429,"Limit",{},None)
+        s=WebSearchSession(opener)
+        s.configure("secret","serpapi")
+        s.background_start()
+        self.assertIsNone(s.background_search("a","Artist","Track"))
+        self.assertFalse(s.background_active())
+        self.assertIsNone(s.background_search("b","Artist","Track"))
+        self.assertEqual(len(calls),1)
+        self.assertEqual(s.status()["remaining"],49)
+        self.assertIn("Limite",s.status()["background_error"])
+        self.assertNotIn("secret",str(s.status()))
+
     def test_urls(self):
         for url in ("file:///x","http://example.com","https://localhost/a","https://192.168.1.1","https://example.com:123","https://example.com/\n"):
             with self.subTest(url=url),self.assertRaises(ValueError):

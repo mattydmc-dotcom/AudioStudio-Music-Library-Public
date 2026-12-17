@@ -32,7 +32,7 @@ class DesktopBridge:
         if not hasattr(self, "_auto_enrichment"):
             probe = next((str(p) for p in (ROOT / "Engine" / "ffprobe.exe", ROOT / "Engine" / "ffprobe") if p.is_file()), None) or shutil.which("ffprobe")
             self._auto_enrichment = AutoEnrichment(self._library_api().model.catalog,
-                    DATA / "music_library" / "covers", resolve_ffmpeg(), probe)
+                    DATA / "music_library" / "covers", resolve_ffmpeg(), probe, web_session=self._web_session())
         return self._auto_enrichment
 
     def library_enrichment_status(self):
@@ -71,8 +71,27 @@ class DesktopBridge:
     def library_web_status(self):
         return self._web_session().status()
 
-    def library_web_configure(self, token):
-        return self._web_session().configure(token)
+    def library_web_configure(self, token, provider="brave"):
+        return self._web_session().configure(token,provider)
+
+    def library_web_background_start(self):
+        state=self._web_session().background_start()
+        self._enrichment()._wake.set()
+        return state
+
+    def library_web_background_stop(self):
+        return self._web_session().background_stop()
+
+    def library_web_pending_list(self):
+        return self._web_session().pending_list()
+
+    def library_web_pending(self, track_id):
+        from music_library.metadata_overrides import web_missing
+        row=web_missing(self._library_api().model.catalog,track_id)
+        return self._web_session().pending(track_id,row["artist"],row["title"])
+
+    def library_web_dismiss(self, track_id):
+        return self._web_session().dismiss(track_id)
 
     def library_web_find(self, track_id):
         from music_library.metadata_overrides import web_missing

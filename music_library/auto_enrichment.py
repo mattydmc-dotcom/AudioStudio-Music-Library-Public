@@ -12,22 +12,25 @@ from .musicbrainz_provider import MusicBrainzProvider, MusicBrainzUnavailable
 from .itunes_provider import ITunesProvider, ITunesUnavailable
 from .coverart_provider import CoverArtProvider, CoverArtUnavailable
 from .metadata_matching import normalize
+from .web_search_provider import WebSearchSession
 
 STAGES = {
     "cover": "(d.cover IS NULL OR d.cover='')",
     "audio": "("+SORTS["bpm"]+" IS NULL OR "+FILTERS["key"]+" IS NULL)",
+    "web": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.label='' OR t.genre='' OR t.year IS NULL OR d.cover IS NULL OR d.cover=''))",
     "musicbrainz": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.label='' OR t.year IS NULL))",
     "coverart": "(t.artist<>'' AND t.title<>'' AND (d.cover IS NULL OR d.cover=''))",
     "itunes": "(t.artist<>'' AND t.title<>'' AND (t.album='' OR t.year IS NULL))",
 }
 
 class AutoEnrichment:
-    def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None):
+    def __init__(self, catalog, cache_dir, ffmpeg=None, ffprobe=None, provider=None, autostart=True, itunes_provider=None, coverart_provider=None, web_session=None):
         self.catalog, self.cache_dir = catalog, Path(cache_dir)
         self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
         self.provider = provider or MusicBrainzProvider()
         self.itunes_provider = itunes_provider or ITunesProvider()
         self.coverart_provider=coverart_provider or CoverArtProvider()
+        self.web_session=web_session or WebSearchSession()
         self._stop, self._wake = Event(), Event()
         self._lock = Lock()
         self._current, self._revision, self._error = None, 0, ""
@@ -92,17 +95,20 @@ class AutoEnrichment:
 
     def _active(self, stage):
         settings = self.settings()
-        return not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"]) and (stage!="coverart" or settings["coverart"])
+        return not self._stop.is_set() and not settings["paused"] and (stage!="musicbrainz" or settings["online"]) and (stage!="itunes" or settings["itunes"]) and (stage!="coverart" or settings["coverart"]) and (stage!="web" or self.web_session.background_active())
 
     def _pick(self, stage):
+        seen=self.web_session.background_seen() if stage=="web" else []
         sql = ("SELECT t.id,t.title,l.path,l.digest"+BASE+
                " JOIN locations l ON l.id=(SELECT id FROM locations WHERE track_id=t.id AND available=1 ORDER BY id LIMIT 1)"
                " WHERE l.digest IS NOT NULL AND "+STAGES[stage]+
                (" AND EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover')" if stage=="coverart" else "")+
                " AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage=?)"+
+               (" AND (d.cover IS NOT NULL AND d.cover<>'' OR EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover'))" if stage=="web" else "")+
+               (" AND t.id NOT IN ("+",".join("?" for _ in seen)+")" if seen else "")+
                " ORDER BY l.id LIMIT 1")
         with self.catalog.connect() as c:
-            row=c.execute(sql,(stage,)).fetchone()
+            row=c.execute(sql,(stage,*seen)).fetchone()
         return dict(row) if row else None
 
     def snapshot(self):
@@ -112,8 +118,9 @@ class AutoEnrichment:
             stages={}
             for stage,outcome,count in c.execute("SELECT stage,outcome,COUNT(*) FROM enrichment_attempts GROUP BY stage,outcome"):
                 stages.setdefault(stage,{})[outcome]=count
+        web=self.web_session.status()
         with self._lock:
-            return {**settings,"current":self._current,"revision":self._revision,"message":self._error,
+            return {**settings,"web":web,"current":self._current,"revision":self._revision,"message":self._error,
                     "counts":counts,"stages":stages,"network_failures":self._network_failures,
                     "retry_seconds":max(0,int(self._net_retry-time.monotonic()+.999)),
                     "itunes_retry_seconds":max(0,int(self._itunes_retry-time.monotonic()+.999)),
@@ -312,6 +319,10 @@ class AutoEnrichment:
                 elif stage=="audio":
                     result=analyze_track(self.catalog,row["id"],self.ffmpeg,self.ffprobe)
                     updated=bool(result.get("bpm") or result.get("camelot"))
+                elif stage=="web":
+                    local=effective(self.catalog,row["id"])
+                    self.web_session.background_search(row["id"],local["artist"],local["title"])
+                    updated=None  # discovery only, no persistent success or database mutation
                 elif stage=="coverart":
                     updated=self._online_cover(row)
                 else:
@@ -347,7 +358,10 @@ class AutoEnrichment:
             except Exception as exc:
                 # A bad query, malformed record, or local update failure MUST NOT
                 # block all following tracks in the queue.
-                self._mark(row,stage,"error")
+                if stage=="web":
+                    self.web_session.background_stop()
+                else:
+                    self._mark(row,stage,"error")
                 with self._lock:
                     self._track_error="Errore "+stage+": "+row["title"]+" ("+type(exc).__name__+")."
             finally:
