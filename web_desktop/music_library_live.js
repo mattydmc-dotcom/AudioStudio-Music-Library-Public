@@ -451,7 +451,7 @@ function startMusicLibrary() {
         const formTitle=document.createElement("h4");formTitle.textContent="Completa i dati mancanti";
         const sourceLabel=document.createElement("label");sourceLabel.textContent="Fonte verificata";sourceLabel.append(inputSource);
         const apiControls=document.createElement("div");apiControls.className="actions";apiControls.style.flexWrap="wrap";
-        let busy=false,saving=false,configured=false,remaining=0,localFields=[],missingCover=false;
+        let busy=false,saving=false,configured=false,remaining=0,localFields=[],missingCover=false,lastSuggestion="";
         function button(label, fn, parent, canRun=()=>true){
             const b=document.createElement("button");b.textContent=label;b.enabledWhen=canRun;
             b.onclick=async()=>{if(busy||!canRun())return;busy=true;render();try{await fn();}catch(e){if(dialog.open)status.textContent=e.message;}finally{busy=false;render();}};
@@ -469,18 +469,45 @@ function startMusicLibrary() {
         }
         button("Configura chiave",async()=>{if(!token.value.trim())throw Error("Inserisci la chiave API personale");try{await api.library_web_configure(token.value,provider.value);}finally{token.value="";}await readState();},apiControls);
         button("Disconnetti",async()=>{await api.library_web_configure("",provider.value);results.replaceChildren();await readState();},apiControls,()=>configured);
+        function chooseSource(result){
+            inputSource.value=result.url;
+            const labelInput=localFields.find(([field])=>field==="label")?.[1];
+            if(labelInput && (!labelInput.value.trim() || labelInput.value===lastSuggestion)){
+                labelInput.value=result.suggested_label||"";
+                lastSuggestion=labelInput.value;
+            }
+            if(labelInput && result.suggested_label && labelInput.value===result.suggested_label){
+                formStatus.textContent="Etichetta proposta: "+result.suggested_label+" · Verifica la release e conferma.";
+            }else if(labelInput){
+                formStatus.textContent="Controlla l'etichetta rispetto alla fonte selezionata.";
+            }
+        }
         function showResults(response,prefix){
             results.replaceChildren();remaining=response.remaining;
             status.textContent=prefix+response.results.length+" risultati web · "+remaining+" tentativi disponibili";
+            const labels=response.labels||[];
+            if(response.auto_applied){
+                formStatus.textContent="Etichetta già completata automaticamente: "+response.auto_applied;
+            }else if(labels.length===1 && !inputSource.value.trim() && localFields.some(([field,input])=>field==="label"&&!input.value.trim())){
+                const source=response.results.find(r=>r.url===labels[0].sources[0]?.url);
+                if(source)chooseSource(source);
+            }else if(labels.length>1){
+                formStatus.textContent="Le fonti propongono etichette diverse: scegli la release corretta.";
+            }
             for(const result of response.results){
                 const item=document.createElement("div");item.style.cssText="border-top:1px solid #607c8070;padding:12px 0";
                 const title=document.createElement("strong");title.textContent=result.title;
                 const snippet=document.createElement("p");snippet.textContent=result.description;
                 const url=document.createElement("div");url.textContent=result.url;url.style.cssText="overflow-wrap:anywhere;font-size:12px";
                 item.append(title,snippet,url);
+                if(result.suggested_label){
+                    const proposal=document.createElement("p");
+                    proposal.textContent="Etichetta proposta: "+result.suggested_label+(result.label_match==="exact"?" · Titolo e artista corrispondenti":" · Da verificare");
+                    item.append(proposal);
+                }
                 const actions=document.createElement("div");actions.className="actions";
                 button("Apri fonte",()=>api.library_web_open(result.url),actions);
-                button("Usa come fonte",async()=>{inputSource.value=result.url;inputSource.focus();},actions,()=>localFields.length>0);
+                button("Usa come fonte",async()=>{chooseSource(result);inputSource.focus();},actions,()=>localFields.length>0);
                 item.append(actions);results.append(item);
             }
             render();
@@ -533,19 +560,24 @@ function startMusicLibrary() {
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;width:min(760px,88vw);max-height:85vh;overflow:auto";
         const title=document.createElement("h3");title.textContent="Ricerca web automatica · Test";
-        const explanation=document.createElement("p");explanation.textContent="Ricerca fino a 10 brani con dati o copertina mancanti. SerpApi: piano gratuito senza carta; Brave: chiave personale e account con carta. Ogni ricerca usa il credito del servizio. Vengono inviati solo artista e titolo; i risultati restano in memoria fino alla chiusura dell'app. Conferma sempre la release prima di salvare.";
+        const explanation=document.createElement("p");explanation.textContent="Ricerca fino a 10 brani con dati o copertina mancanti. SerpApi: piano gratuito senza carta; Brave: chiave personale e account con carta. Ogni ricerca usa il credito del servizio. Vengono inviati solo artista e titolo; i risultati restano in memoria fino alla chiusura dell'app. Verifica la release prima di salvare; puoi anche autorizzare il salvataggio automatico delle sole etichette concordanti.";
         const service=document.createElement("select");service.setAttribute("aria-label","Servizio di ricerca");
         for(const [v,n] of [["serpapi","Google · SerpApi"],["brave","Brave Search"]]){const o=document.createElement("option");o.value=v;o.textContent=n;service.append(o);}
         const token=document.createElement("input");token.type="password";token.placeholder="Chiave API personale";token.autocomplete="off";token.setAttribute("aria-label","Chiave API");
+        const autoLabel=document.createElement("input");autoLabel.type="checkbox";
+        const autoLabelRow=document.createElement("p");const autoLabelText=document.createElement("label");
+        autoLabelText.append(autoLabel,document.createTextNode(" Completa automaticamente l’etichetta mancante quando almeno due siti concordano e artista, titolo e versione corrispondono"));
+        autoLabelRow.append(autoLabelText);
         const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
         const status=document.createElement("p");status.setAttribute("role","status");
         const output=document.createElement("div");
         let busy=false,polling=false,state={configured:false,remaining:0,background_remaining:0},previous="";
         function render(){
             for(const b of controls.querySelectorAll("button"))b.disabled=busy||!b.allowed();
+            autoLabel.disabled=busy||!!state.background_remaining||!!state.background_inflight;
             status.textContent=(state.configured?(state.provider==="serpapi"?"SerpApi":"Brave")+" · "+state.remaining+" richieste disponibili":"Nessuna chiave configurata")+
                 " · "+(state.background_inflight?"Ricerca in corso · "+state.background_remaining+" richieste rimanenti":state.background_retry_seconds?"Attesa rete "+state.background_retry_seconds+" s · "+state.background_remaining+" richieste rimanenti":state.background_remaining?"Test attivo: "+state.background_remaining+" richieste rimanenti":"Test non attivo")+
-                " · "+(state.searched||0)+" brani cercati · "+(state.background_failed||0)+" errori · "+(state.no_match||0)+" senza risultati · "+(state.pending_count||0)+" da verificare"+
+                " · "+(state.searched||0)+" brani cercati · "+(state.background_failed||0)+" errori · "+(state.no_match||0)+" senza risultati · "+(state.pending_count||0)+" con risultati · "+(state.auto_label_count||0)+" etichette completate"+
                 (state.background_error?" · Ultimo problema: "+(state.background_last_failed?state.background_last_failed+" · ":"")+state.background_error:"");
         }
         function button(label,fn,allowed=()=>true){
@@ -569,7 +601,7 @@ function startMusicLibrary() {
                     previous=hash;output.replaceChildren();
                     if(!list.length){const p=document.createElement("p");p.textContent="Nessun risultato in attesa.";output.append(p);}
                     for(const row of list){
-                        const line=document.createElement("p");const text=document.createTextNode([row.artist,row.title].filter(Boolean).join(" — ")+" · "+row.count+" risultati ");
+                        const line=document.createElement("p");const text=document.createTextNode([row.artist,row.title].filter(Boolean).join(" — ")+" · "+row.count+" risultati "+(row.auto_applied?"· Etichetta salvata: "+row.auto_applied+" ":row.labels?.length===1?"· Etichetta proposta: "+row.labels[0].label+" ":row.labels?.length>1?"· Etichette discordanti ":""));
                         const open=document.createElement("button");open.textContent="Verifica";open.onclick=()=>{dialog.close();webLookup(row.track_id);};
                         const dismiss=document.createElement("button");dismiss.textContent="Scarta";dismiss.onclick=async()=>{dismiss.disabled=true;try{await api.library_web_dismiss(row.track_id);await update();}catch(e){status.textContent=e.message;dismiss.disabled=false;}};
                         line.append(text,open,dismiss);output.append(line);
@@ -580,11 +612,11 @@ function startMusicLibrary() {
         }
         button("Ottieni chiave gratuita",()=>api.library_web_open("https://serpapi.com/users/sign_up"));
         button("Configura",async()=>{if(!token.value.trim())throw Error("Inserisci la chiave personale");try{await api.library_web_configure(token.value,service.value);}finally{token.value="";}});
-        button("Avvia test (10 brani)",()=>api.library_web_background_start(),()=>state.configured&&state.remaining>0&&!state.background_remaining&&!state.background_inflight);
+        button("Avvia test (10 brani)",()=>api.library_web_background_start(autoLabel.checked),()=>state.configured&&state.remaining>0&&!state.background_remaining&&!state.background_inflight);
         button("Ferma test",()=>api.library_web_background_stop(),()=>state.background_remaining>0||state.background_inflight);
         button("Disconnetti",()=>api.library_web_configure("",service.value),()=>state.configured);
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
-        dialog.append(title,explanation,service,token,controls,status,output,close);
+        dialog.append(title,explanation,service,token,autoLabelRow,controls,status,output,close);
         document.body.append(dialog);dialog.showModal();render();
         const timer=setInterval(()=>{if(!busy&&dialog.open)update().catch(e=>status.textContent=e.message);},1500);
         dialog.addEventListener("close",()=>{clearInterval(timer);token.value="";dialog.remove();},{once:true});

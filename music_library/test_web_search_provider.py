@@ -178,6 +178,25 @@ class WebSearchTests(unittest.TestCase):
                 source_url(url)
         self.assertEqual(source_url("https://label.example.com/release"),"https://label.example.com/release")
 
+    def test_label_suggestions_require_batch_opt_in(self):
+        data={"organic_results":[
+            {"title":"Track (Extended Mix) by Artist","link":"https://www.beatport.com/track/track/1","rich_snippet":{"top":{"extensions":["Label: Example Records"]}}},
+            {"title":"Track (Extended Mix) by Artist","link":"https://www.beatstats.com/track/track/1","snippet":"Label. Example Records. BPM 128"}]}
+        session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps(data).encode()))
+        session.configure("test","serpapi")
+        session.background_start(1)
+        self.assertTrue(session.background_search("one","Artist","Track (Extended Mix)"))
+        self.assertIsNone(session.automatic_label("one","Artist","Track (Extended Mix)",""))
+        session.background_start(1,auto_label=True)
+        self.assertIsNone(session.automatic_label("one","Artist","Track (Extended Mix)",""))
+        self.assertTrue(session.background_search("two","Artist","Track (Extended Mix)"))
+        self.assertEqual(session.automatic_label("two","Artist","Track (Extended Mix)","")["label"],"Example Records")
+        session.mark_label_applied("two","Example Records")
+        self.assertEqual(session.status()["auto_label_count"],1)
+        self.assertIsNone(session.automatic_label("two","Artist","Track (Extended Mix)",""))
+        self.assertEqual(session.pending("two","Artist","Track (Extended Mix)")["auto_applied"],"Example Records")
+
+
 class WebCompletionTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()

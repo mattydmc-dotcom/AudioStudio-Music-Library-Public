@@ -74,8 +74,8 @@ class DesktopBridge:
     def library_web_configure(self, token, provider="brave"):
         return self._web_session().configure(token,provider)
 
-    def library_web_background_start(self):
-        state=self._web_session().background_start()
+    def library_web_background_start(self, auto_label=False):
+        state=self._web_session().background_start(auto_label=auto_label)
         self._enrichment()._wake.set()
         return state
 
@@ -94,9 +94,9 @@ class DesktopBridge:
         return self._web_session().dismiss(track_id)
 
     def library_web_find(self, track_id):
-        from music_library.metadata_overrides import web_missing
-        row=web_missing(self._library_api().model.catalog,track_id)
-        return self._web_session().search(row["artist"],row["title"])
+        from music_library.metadata_overrides import effective
+        row=effective(self._library_api().model.catalog,track_id)
+        return self._web_session().search(row["artist"],row["title"],row.get("album") or "")
 
     def library_web_missing(self, track_id):
         from music_library.metadata_overrides import web_missing

@@ -219,6 +219,30 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.auto.run_once()
         self.assertEqual(order,["web","musicbrainz"])
 
+    @patch.object(AutoEnrichment,"_cover",return_value=False)
+    @patch("music_library.auto_enrichment.analyze_track",return_value={"bpm":128,"camelot":"8A"})
+    def test_web_auto_label_only_missing_and_with_explicit_opt_in(self,analyze,cover):
+        from .web_search_provider import WebSearchSession
+        import json
+        self.auto.web_session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps({"organic_results":[
+            {"title":"Track by Artist [Example Records]","link":"https://www.beatport.com/track/track/1"},
+            {"title":"Track by Artist","link":"https://www.beatstats.com/track/track/1","snippet":"Label: Example Records · BPM 128"}]}).encode()))
+        self.auto.web_session.configure("test","serpapi")
+        self.auto.web_session.background_start(1,auto_label=True)
+        self.assertTrue(self.auto.run_once())
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Example Records")
+        self.assertEqual(self.auto.web_session.status()["auto_label_count"],1)
+        with self.catalog.connect() as c:
+            rows=c.execute("SELECT field,provider,source_url FROM metadata_overrides WHERE track_id=?",(self.track,)).fetchall()
+            self.assertEqual([tuple(row) for row in rows],[("label","web","https://www.beatport.com/track/track/1")])
+        self.assertFalse(self.auto.web_session.automatic_label(self.track,"Artist","Track",""))
+        # Start a new session: known label remains untouched and is not counted again.
+        self.auto.web_session.configure("new-key","serpapi")
+        self.auto.web_session.background_start(1,auto_label=True)
+        self.auto.run_once()
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Example Records")
+        self.assertEqual(self.auto.web_session.status()["auto_label_count"],0)
+
     def test_local_bpm_precedes_analysis(self):
         from music_analysis import ANALYSIS_VERSION
         with self.catalog.connect() as c:

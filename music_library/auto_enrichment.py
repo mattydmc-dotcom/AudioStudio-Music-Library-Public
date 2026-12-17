@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 from pathlib import Path
 from threading import Event, Lock, Thread
 from .query import BASE, SORTS, FILTERS
-from .metadata_overrides import effective, apply
+from .metadata_overrides import effective, apply, is_missing
 from .analysis import analyze_track
 from .musicbrainz_provider import MusicBrainzProvider, MusicBrainzUnavailable
 from .itunes_provider import ITunesProvider, ITunesUnavailable
@@ -321,8 +321,24 @@ class AutoEnrichment:
                     updated=bool(result.get("bpm") or result.get("camelot"))
                 elif stage=="web":
                     local=effective(self.catalog,row["id"])
-                    self.web_session.background_search(row["id"],local["artist"],local["title"])
-                    updated=None  # discovery only, no persistent success or database mutation
+                    found=self.web_session.background_search(row["id"],local["artist"],local["title"],local.get("album") or "")
+                    if found and is_missing(local.get("label")) and not self.settings()["paused"] and not self._stop.is_set():
+                        suggestion=self.web_session.automatic_label(row["id"],local["artist"],local["title"],local.get("album") or "")
+                        if suggestion:
+                            with self.catalog.connect() as c:
+                                valid=c.execute("SELECT 1 FROM locations WHERE track_id=? AND digest=? AND path=? AND available=1",(row["id"],row["digest"],row["path"])).fetchone()
+                            if valid and not self.settings()["paused"]:
+                                proposal={"track_id":row["id"],"provider":"web","external_id":"web","source_url":suggestion["sources"][0]["url"],
+                                          "identity":{f:local.get(f) for f in ("artist","title","album","duration")},
+                                          "changes":[{"field":"label","current":local.get("label"),"proposed":suggestion["label"]}]}
+                                try:
+                                    if apply(self.catalog,proposal,["label"])["updated"]:
+                                        self.web_session.mark_label_applied(row["id"],suggestion["label"])
+                                        with self._lock:self._revision+=1
+                                except ValueError:
+                                    # Existing edit or changed track: keep the suggestion for manual review.
+                                    pass
+                    updated=None  # web attempts are session-local; only confirmed metadata persists
                 elif stage=="coverart":
                     updated=self._online_cover(row)
                 else:

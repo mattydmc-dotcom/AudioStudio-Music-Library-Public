@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
 from .discogs_provider import NoRedirect
+from .web_label_matching import suggest_labels
 
 ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 SERP_ENDPOINT = "https://serpapi.com/search.json"
@@ -77,6 +78,8 @@ class WebSearchSession:
         self._open=opener or build_opener(NoRedirect()).open
         self._background_remaining=0
         self._background_inflight=False
+        self._auto_label=False
+        self._auto_label_count=0
         self._retry_at=0
         self._clock=clock
         self._consecutive_failures=0
@@ -94,6 +97,7 @@ class WebSearchSession:
                     "background_remaining":self._background_remaining,"background_limit":BACKGROUND_LIMIT,
                     "background_error":self._background_error,"pending_count":len(self._pending),
                     "background_inflight":self._background_inflight,"background_failed":self._failed,
+                    "auto_label":self._auto_label,"auto_label_count":self._auto_label_count,
                     "background_last_failed":self._last_failed,
                     "background_retry_seconds":max(0,math.ceil(self._retry_at-self._clock())),
                     "searched":self._searched,"no_match":self._no_match}
@@ -110,6 +114,8 @@ class WebSearchSession:
             self._generation+=1
             self._background_remaining=0
             self._background_inflight=False
+            self._auto_label=False
+            self._auto_label_count=0
             self._retry_at=0
             self._consecutive_failures=self._failed=0
             self._last_failed=""
@@ -119,8 +125,8 @@ class WebSearchSession:
             self._searched=self._no_match=0
         return self.status()
 
-    def background_start(self,limit=BACKGROUND_LIMIT):
-        if type(limit) is not int or not 1<=limit<=BACKGROUND_LIMIT:
+    def background_start(self,limit=BACKGROUND_LIMIT,auto_label=False):
+        if type(limit) is not int or not 1<=limit<=BACKGROUND_LIMIT or type(auto_label) is not bool:
             raise ValueError("Limite test web non valido")
         with self._lock:
             if not self._token:
@@ -130,6 +136,7 @@ class WebSearchSession:
             if self._background_remaining or self._background_inflight:
                 raise ValueError("Il test web è già in corso")
             self._background_remaining=min(limit,self._remaining)
+            self._auto_label=auto_label
             self._background_error=""
             self._last_failed=""
             self._retry_at=0
@@ -139,6 +146,7 @@ class WebSearchSession:
     def background_stop(self):
         with self._lock:
             self._background_remaining=0
+            self._auto_label=False
             self._retry_at=0
         return self.status()
 
@@ -152,15 +160,31 @@ class WebSearchSession:
 
     def pending_list(self):
         with self._lock:
-            return [{"track_id":track_id,"artist":row["artist"],"title":row["title"],"count":len(row["results"])}
+            return [{"track_id":track_id,"artist":row["artist"],"title":row["title"],"count":len(row["results"]),
+                     "labels":row.get("labels",[]),"auto_applied":row.get("auto_applied","")}
                     for track_id,row in self._pending.items()]
 
     def pending(self,track_id,artist,title):
         with self._lock:
             row=self._pending.get(track_id)
             if row and row["artist"]==artist and row["title"]==title:
-                return {"results":[dict(item) for item in row["results"]],**self.status()}
+                return {"results":[dict(item) for item in row["results"]],"labels":row.get("labels",[]),"auto_applied":row.get("auto_applied",""),**self.status()}
             return {"results":[],**self.status()}
+
+    def automatic_label(self,track_id,artist,title,album):
+        with self._lock:
+            row=self._pending.get(track_id)
+            if not self._auto_label or not row or not row.get("auto_label_allowed") or row.get("auto_applied") or row["artist"]!=artist or row["title"]!=title or row.get("album","")!=album:
+                return None
+            labels=row.get("labels",[])
+            return labels[0] if len(labels)==1 and labels[0]["auto_eligible"] else None
+
+    def mark_label_applied(self,track_id,label):
+        with self._lock:
+            row=self._pending.get(track_id)
+            if row and not row.get("auto_applied"):
+                row["auto_applied"]=label
+                self._auto_label_count+=1
 
     def dismiss(self,track_id):
         with self._lock:
@@ -237,21 +261,36 @@ class WebSearchSession:
             if not title or url in seen:
                 continue
             seen.add(url)
-            results.append({"title":title,"description":plain(item.get(description_key),600),"url":url})
+            result={"title":title,"description":plain(item.get(description_key),600),"url":url}
+            # Some Google organic results include explicit extensions, retain only labeled facts.
+            if provider=="serpapi" and isinstance(item.get("rich_snippet"),dict):
+                extra=[]
+                for section in ("top","bottom"):
+                    obj=item["rich_snippet"].get(section,{})
+                    if not isinstance(obj,dict):continue
+                    ext=obj.get("extensions",[])
+                    if isinstance(ext,list):
+                        extra.extend(plain(x,180) for x in ext[:10] if isinstance(x,str) and re.search(r"\b(?:record\s+label|label|etichetta)\b",x,re.I))
+                    detected=obj.get("detected_extensions",{})
+                    if isinstance(detected,dict):
+                        for k in ("label","record_label"):
+                            if isinstance(detected.get(k),str):extra.append("Label: "+plain(detected[k],90))
+                if extra:result["label_text"]=extra[:10]
+            results.append(result)
         return sorted(results,key=result_rank)
 
-    def search(self,artist,title):
+    def search(self,artist,title,album=""):
         query=search_query(artist,title)
         with self._lock:
             provider,request,generation=self._reserve(query)
             if self._remaining==0:self._background_remaining=0
-        results=self._fetch(provider,request)
+        results,labels=suggest_labels(self._fetch(provider,request),artist,title,album)
         with self._lock:
             if generation!=self._generation:
                 raise RuntimeError("Configurazione web cambiata durante la ricerca")
-            return {"results":results,**self.status()}
+            return {"results":results,"labels":labels,**self.status()}
 
-    def background_search(self,track_id,artist,title):
+    def background_search(self,track_id,artist,title,album=""):
         query=search_query(artist,title)
         with self._lock:
             if not self.background_active() or track_id in self._seen:
@@ -260,8 +299,9 @@ class WebSearchSession:
             self._background_remaining=max(0,min(self._background_remaining-1,self._remaining))
             self._seen.add(track_id)
             self._background_inflight=True
+            auto_label_allowed=self._auto_label
         try:
-            results=self._fetch(provider,request)
+            results,labels=suggest_labels(self._fetch(provider,request),artist,title,album)
         except RuntimeError as exc:
             with self._lock:
                 if generation==self._generation:
@@ -286,7 +326,7 @@ class WebSearchSession:
             self._retry_at=0
             self._searched+=1
             if results:
-                self._pending[track_id]={"artist":artist,"title":title,"results":results}
+                self._pending[track_id]={"artist":artist,"title":title,"album":album,"results":results,"labels":labels,"auto_label_allowed":auto_label_allowed}
             else:
                 self._no_match+=1
         return bool(results)
