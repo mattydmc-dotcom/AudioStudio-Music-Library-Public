@@ -433,13 +433,14 @@ function startMusicLibrary() {
     function renderAITrial(container,report){
         container.replaceChildren();
         const summary=document.createElement("p");
-        summary.textContent="AI locale · "+report.source_count+" fonti · "+report.seconds+" s · "+report.proposals.length+" proposte · "+report.rejected+" non convalidate. Nessun dato salvato.";
+        summary.textContent="AI locale · "+report.source_count+" fonti · "+report.seconds+" s · "+(report.candidate_count??report.proposals.length)+" candidati estratti · "+(report.selected_count??report.proposals.length)+" selezionati dall'AI · "+report.rejected+" ID non validi. Nessun dato salvato.";
         container.append(summary);
-        const names={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"};
+        const names={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno",cover:"Pagina candidata per la copertina"};
+        if(report.ai_error){const p=document.createElement("p");p.textContent="Risposta AI non valida: "+report.ai_error;container.append(p);}
         function show(proposal,parent){
             const row=document.createElement("p");
             const strong=document.createElement("strong");strong.textContent=(names[proposal.field]||proposal.field)+": "+proposal.value;
-            const evidence=document.createElement("p");evidence.textContent="Evidenza: "+proposal.evidence;
+            const evidence=document.createElement("p");evidence.textContent="Evidenza: "+proposal.evidence+(proposal.support_count?" · "+proposal.support_count+" fonti collegate":"");
             const link=document.createElement("button");link.textContent="Apri fonte";link.onclick=()=>api.library_web_open(proposal.url).catch(e=>{evidence.textContent=e.message;});
             row.append(strong);parent.append(row,evidence,link);
         }
@@ -454,7 +455,14 @@ function startMusicLibrary() {
             const link=document.createElement("button");link.textContent="Apri release";link.onclick=()=>api.library_web_open(report.cover_candidate.url).catch(e=>{p.textContent=e.message;});
             container.append(p,link);
         }
-        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate){
+        if(report.unselected_candidates?.length){
+            const p=document.createElement("p");p.textContent="Evidenze estratte, non confermate dall’AI";container.append(p);
+            for(const candidate of report.unselected_candidates)show(candidate,container);
+        }
+        if(report.no_evidence?.length){
+            const p=document.createElement("p");p.textContent="Nessuna evidenza disponibile nelle fonti per: "+report.no_evidence.map(f=>names[f]||f).join(", ")+". Non è un'incongruenza.";container.append(p);
+        }
+        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate&&!report.unselected_candidates?.length){
             const p=document.createElement("p");p.textContent="Nessuna proposta supportata dalle evidenze.";
             container.append(p);
         }
@@ -462,7 +470,7 @@ function startMusicLibrary() {
     function addAIHelp(container){
         const p=document.createElement("p");p.textContent="AI sperimentale, facoltativa. Scarica i file una sola volta nella cartella Engine/AI: llama.cpp CPU x64 (tutte le DLL) e il modello Qwen GGUF ufficiale. Nessuna installazione o servizio cloud.";
         container.append(p);
-        for(const [name,url] of [["Scarica motore CPU x64","https://github.com/ggml-org/llama.cpp/releases/latest"],["Scarica modello Qwen (1,12 GB)","https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"]]){
+        for(const [name,url] of [["Scarica motore CPU x64","https://github.com/ggml-org/llama.cpp/releases/download/b13414/llama-b13414-bin-win-cpu-x64.zip"],["Scarica modello Qwen (1,12 GB)","https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"]]){
             const b=document.createElement("button");b.textContent=name;b.onclick=()=>api.library_web_open(url).catch(e=>{p.textContent=e.message;});container.append(b);
         }
     }

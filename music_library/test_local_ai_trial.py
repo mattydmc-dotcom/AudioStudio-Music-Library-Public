@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from .local_ai_trial import LocalAITrial, prepare_review, validate_review, demo_data
+from .local_ai_trial import LocalAITrial, prepare_review, validate_review, demo_data, prepare_candidates, selection_payload, validate_selection
 
 class LocalAITrialTests(unittest.TestCase):
     def setUp(self):
@@ -59,6 +59,54 @@ class LocalAITrialTests(unittest.TestCase):
         self.assertEqual(r["proposals"],[])
         self.assertIsNone(r["cover_candidate"])
 
+    def test_grounded_candidates_from_demo(self):
+        context,sources=prepare_review(self.local,self.results,["label","album","genre","year"],True)
+        candidates=prepare_candidates(context,sources)
+        values={x["field"]:x["value"] for x in candidates}
+        self.assertEqual(values["label"],"High Contrast Recordings (Be Yourself Music)")
+        self.assertEqual(values["album"],"Another Day Another Riff")
+        self.assertEqual(values["year"],"2026")
+        self.assertIn("cover",values)
+        self.assertNotIn("genre",values)
+        self.assertEqual(len(candidates),4)
+        label=next(c for c in candidates if c["field"]=="label")
+        self.assertEqual(label["support_count"],2)
+        self.assertTrue(label["corroborated"])
+        data,schema=selection_payload(context,candidates)
+        self.assertNotIn("https://",json.dumps(data))
+        self.assertEqual(schema["properties"]["selected_ids"]["items"]["enum"],[1,2,3,4])
+        report=validate_selection('{"selected_ids":[1,2,3,4]}',context,sources,candidates)
+        self.assertEqual(report["selected_count"],4)
+        self.assertEqual(len(report["proposals"]),3)
+        self.assertEqual(report["no_evidence"],["genre"])
+        self.assertEqual(report["rejected"],0)
+        self.assertIsNotNone(report["cover_candidate"])
+
+    def test_unknown_ids_abstention_and_conflicts_are_distinct(self):
+        context,sources=prepare_review(self.local,self.results,["label","album","year","genre"],True)
+        candidates=prepare_candidates(context,sources)
+        report=validate_selection('{"selected_ids":[99,"1",true,1,1]}',context,sources,candidates)
+        self.assertEqual(report["selected_count"],1)
+        self.assertEqual(report["rejected"],3)
+        self.assertEqual(len(report["proposals"]),1)
+        self.assertEqual(len(report["unselected_candidates"]),3)
+        self.assertEqual(report["conflicts"],[])
+        self.results[1]["description"]="Label: Different Records"
+        context,sources=prepare_review(self.local,self.results,["label"],False)
+        candidates=prepare_candidates(context,sources)
+        self.assertEqual(len(candidates),2)
+        report=validate_selection('{"selected_ids":[1]}',context,sources,candidates)
+        self.assertEqual(report["proposals"],[])
+        self.assertEqual(len(report["conflicts"][0]["options"]),2)
+
+    def test_candidates_never_include_known_fields_or_wrong_mix(self):
+        context,sources=prepare_review(self.local,[{"title":"Dutch Force Another Day Another Riff (Radio Edit)",
+             "description":"Label: Example Records. Genre: Trance. Release Date: 2026-12-11",
+             "url":"https://www.beatport.com/track/track/1"}],["label","bpm"],True)
+        self.assertEqual(prepare_candidates(context,sources),[])
+        context,sources=prepare_review(self.local,self.results,["year"],False)
+        self.assertEqual([x["field"] for x in prepare_candidates(context,sources)],["year"])
+
     def test_optional_without_model_never_starts_process(self):
         with tempfile.TemporaryDirectory() as root:
             trial=LocalAITrial(Path(root))
@@ -108,3 +156,4 @@ class LocalAITrialTests(unittest.TestCase):
                 report=trial.review(self.local,self.results,["label"],True)
             self.assertTrue(report["read_only"])
             self.assertIn("seconds",report)
+

@@ -42,7 +42,7 @@ Il pulsante nella barra laterale controlla l'intera libreria senza selezionare s
 
 ## Prova AI locale
 
-Prototipo sperimentale e facoltativo: confronta i risultati web già ottenuti con un modello locale, senza salvare dati o scaricare immagini. Per prepararlo, consulta [AI-LOCALE.md](AI-LOCALE.md). BPM e tonalità restano interni. Il pacchetto principale non contiene il motore o il modello AI.
+Prototipo sperimentale e facoltativo: estrae candidati con evidenze dai risultati web già ottenuti e chiede al modello locale di selezionare soltanto i loro identificativi. Mostra separatamente i dati selezionati, quelli non confermati, le alternative discordanti e i campi senza evidenze. Non salva dati né scarica immagini. Per prepararlo, consulta [AI-LOCALE.md](AI-LOCALE.md). BPM e tonalità restano interni. Il pacchetto principale non contiene il motore o il modello AI.
 
 ## Stato della distribuzione
 La CI pubblica verifica il sorgente, compila una preview Windows x64, prepara uno ZIP portable sul runner e ne verifica l'avvio dopo l'estrazione, oltre a FFmpeg e FFprobe. **Lo ZIP eseguibile non viene caricato come artifact pubblico.**
