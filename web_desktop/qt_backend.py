@@ -98,6 +98,31 @@ class DesktopBridge:
         row=effective(self._library_api().model.catalog,track_id)
         return self._web_session().search(row["artist"],row["title"],row.get("album") or "")
 
+    def _local_ai(self):
+        from music_library.local_ai_trial import LocalAITrial
+        if not hasattr(self,"_ai_trial"):
+            self._ai_trial=LocalAITrial(ROOT)
+        return self._ai_trial
+
+    def library_ai_status(self):
+        return self._local_ai().status()
+
+    def library_ai_review(self, track_id, results):
+        from music_library.metadata_overrides import effective, web_missing
+        catalog=self._library_api().model.catalog
+        row=effective(catalog,track_id)
+        missing=web_missing(catalog,track_id)
+        return self._local_ai().review(row,results,missing["missing"],missing["missing_cover"])
+
+    def library_ai_demo(self):
+        from music_library.local_ai_trial import demo_data
+        local,results=demo_data()
+        return self._local_ai().review(local,results,["label","album","genre","year"],True)
+
+    def library_ai_cancel(self):
+        if hasattr(self,"_ai_trial"):
+            self._ai_trial.cancel()
+
     def library_web_missing(self, track_id):
         from music_library.metadata_overrides import web_missing
         return web_missing(self._library_api().model.catalog,track_id)

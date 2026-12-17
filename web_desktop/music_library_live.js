@@ -430,6 +430,42 @@ function startMusicLibrary() {
     }
     // Temporary modal using the existing settings entry; no changes to the approved layout.
     // Independent web source. Results are suggestions, never written without confirmation.
+    function renderAITrial(container,report){
+        container.replaceChildren();
+        const summary=document.createElement("p");
+        summary.textContent="AI locale · "+report.source_count+" fonti · "+report.seconds+" s · "+report.proposals.length+" proposte · "+report.rejected+" non convalidate. Nessun dato salvato.";
+        container.append(summary);
+        const names={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno"};
+        function show(proposal,parent){
+            const row=document.createElement("p");
+            const strong=document.createElement("strong");strong.textContent=(names[proposal.field]||proposal.field)+": "+proposal.value;
+            const evidence=document.createElement("p");evidence.textContent="Evidenza: "+proposal.evidence;
+            const link=document.createElement("button");link.textContent="Apri fonte";link.onclick=()=>api.library_web_open(proposal.url).catch(e=>{evidence.textContent=e.message;});
+            row.append(strong);parent.append(row,evidence,link);
+        }
+        for(const proposal of report.proposals)show(proposal,container);
+        for(const conflict of report.conflicts){
+            const p=document.createElement("p");p.textContent="Incongruenza · "+(names[conflict.field]||conflict.field)+": verifica le opzioni";
+            container.append(p);
+            for(const proposal of conflict.options)show(proposal,container);
+        }
+        if(report.cover_candidate){
+            const p=document.createElement("p");p.textContent="Pagina candidata per la copertina originale (immagine non scaricata): "+report.cover_candidate.source_title;
+            const link=document.createElement("button");link.textContent="Apri release";link.onclick=()=>api.library_web_open(report.cover_candidate.url).catch(e=>{p.textContent=e.message;});
+            container.append(p,link);
+        }
+        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate){
+            const p=document.createElement("p");p.textContent="Nessuna proposta supportata dalle evidenze.";
+            container.append(p);
+        }
+    }
+    function addAIHelp(container){
+        const p=document.createElement("p");p.textContent="AI sperimentale, facoltativa. Scarica i file una sola volta nella cartella Engine/AI: llama.cpp CPU x64 (tutte le DLL) e il modello Qwen GGUF ufficiale. Nessuna installazione o servizio cloud.";
+        container.append(p);
+        for(const [name,url] of [["Scarica motore CPU x64","https://github.com/ggml-org/llama.cpp/releases/latest"],["Scarica modello Qwen (1,12 GB)","https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"]]){
+            const b=document.createElement("button");b.textContent=name;b.onclick=()=>api.library_web_open(url).catch(e=>{p.textContent=e.message;});container.append(b);
+        }
+    }
     async function webLookup(trackId){
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:var(--panel-bg,#20383e);color:var(--text-color,#edf4f5);border:1px solid #d4aa70;border-radius:8px;padding:24px;width:min(760px,88vw);max-height:85vh;overflow:auto";
@@ -451,7 +487,8 @@ function startMusicLibrary() {
         const formTitle=document.createElement("h4");formTitle.textContent="Completa i dati mancanti";
         const sourceLabel=document.createElement("label");sourceLabel.textContent="Fonte verificata";sourceLabel.append(inputSource);
         const apiControls=document.createElement("div");apiControls.className="actions";apiControls.style.flexWrap="wrap";
-        let busy=false,saving=false,configured=false,remaining=0,localFields=[],missingCover=false,lastSuggestion="";
+        let busy=false,saving=false,configured=false,remaining=0,localFields=[],missingCover=false,lastSuggestion="",lastResults=[],aiRunning=false;
+        const aiOutput=document.createElement("div");
         function button(label, fn, parent, canRun=()=>true){
             const b=document.createElement("button");b.textContent=label;b.enabledWhen=canRun;
             b.onclick=async()=>{if(busy||!canRun())return;busy=true;render();try{await fn();}catch(e){if(dialog.open)status.textContent=e.message;}finally{busy=false;render();}};
@@ -468,7 +505,7 @@ function startMusicLibrary() {
             render();
         }
         button("Configura chiave",async()=>{if(!token.value.trim())throw Error("Inserisci la chiave API personale");try{await api.library_web_configure(token.value,provider.value);}finally{token.value="";}await readState();},apiControls);
-        button("Disconnetti",async()=>{await api.library_web_configure("",provider.value);results.replaceChildren();await readState();},apiControls,()=>configured);
+        button("Disconnetti",async()=>{await api.library_web_configure("",provider.value);results.replaceChildren();lastResults=[];aiOutput.replaceChildren();await readState();},apiControls,()=>configured);
         function chooseSource(result){
             inputSource.value=result.url;
             const labelInput=localFields.find(([field])=>field==="label")?.[1];
@@ -483,7 +520,7 @@ function startMusicLibrary() {
             }
         }
         function showResults(response,prefix){
-            results.replaceChildren();remaining=response.remaining;
+            results.replaceChildren();lastResults=response.results||[];aiOutput.replaceChildren();remaining=response.remaining;
             status.textContent=prefix+response.results.length+" risultati web · "+remaining+" tentativi disponibili";
             const labels=response.labels||[];
             if(response.auto_applied){
@@ -513,12 +550,26 @@ function startMusicLibrary() {
             render();
         }
         button("Cerca nell'app",async()=>{
-            status.textContent="Ricerca web in corso…";results.replaceChildren();
+            status.textContent="Ricerca web in corso…";results.replaceChildren();lastResults=[];aiOutput.replaceChildren();
             try{
                 const response=await api.library_web_find(trackId);
                 if(dialog.open)showResults(response,"");
             }catch(e){const s=await api.library_web_status();remaining=s.remaining;throw e;}
         },apiControls,()=>configured&&remaining>0);
+        button("Prova AI locale",async()=>{
+            aiOutput.replaceChildren();
+            const p=document.createElement("p");p.textContent="Analisi AI locale in corso… Caricamento e analisi possono richiedere fino a circa due minuti.";
+            const cancel=document.createElement("button");cancel.textContent="Interrompi AI";cancel.onclick=()=>api.library_ai_cancel();
+            aiOutput.append(p,cancel);
+            try{
+                const state=await api.library_ai_status();
+                if(!state.engine||!state.model){aiOutput.replaceChildren();addAIHelp(aiOutput);return;}
+                aiRunning=true;
+                const report=await api.library_ai_review(trackId,lastResults);
+                if(dialog.open)renderAITrial(aiOutput,report);
+            }catch(e){if(dialog.open){aiOutput.replaceChildren();const error=document.createElement("p");error.textContent=e.message;aiOutput.append(error);}}
+            finally{aiRunning=false;}
+        },apiControls,()=>lastResults.length>0&&(localFields.length>0||missingCover));
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>{if(!saving)dialog.close();};
         const confirm=button("Conferma dati mancanti",async()=>{
             const changes=Object.fromEntries(localFields.map(([name,input])=>[name,input.value.trim()]).filter(([,value])=>value));
@@ -533,9 +584,9 @@ function startMusicLibrary() {
             }catch(e){formStatus.textContent=e.message;}
             finally{saving=false;close.disabled=false;}
         },document.createDocumentFragment(),()=>localFields.length>0);
-        dialog.append(h,trackName,note,buttons,apiInfo,provider,token,apiControls,status,results,formTitle,fields,sourceLabel,formStatus,confirm,close);
+        dialog.append(h,trackName,note,buttons,apiInfo,provider,token,apiControls,status,aiOutput,results,formTitle,fields,sourceLabel,formStatus,confirm,close);
         dialog.addEventListener("cancel",e=>{if(saving)e.preventDefault();});
-        dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
+        dialog.addEventListener("close",()=>{if(aiRunning)api.library_ai_cancel().catch(()=>{});token.value="";dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();
         busy=true;render();
         try{
@@ -570,8 +621,8 @@ function startMusicLibrary() {
         autoLabelRow.append(autoLabelText);
         const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
         const status=document.createElement("p");status.setAttribute("role","status");
-        const output=document.createElement("div");
-        let busy=false,polling=false,state={configured:false,remaining:0,background_remaining:0},previous="";
+        const output=document.createElement("div");const aiOutput=document.createElement("div");
+        let aiRunning=false,busy=false,polling=false,state={configured:false,remaining:0,background_remaining:0},previous="";
         function render(){
             for(const b of controls.querySelectorAll("button"))b.disabled=busy||!b.allowed();
             autoLabel.disabled=busy||!!state.background_remaining||!!state.background_inflight;
@@ -614,12 +665,26 @@ function startMusicLibrary() {
         button("Configura",async()=>{if(!token.value.trim())throw Error("Inserisci la chiave personale");try{await api.library_web_configure(token.value,service.value);}finally{token.value="";}});
         button("Avvia test (10 brani)",()=>api.library_web_background_start(autoLabel.checked),()=>state.configured&&state.remaining>0&&!state.background_remaining&&!state.background_inflight);
         button("Ferma test",()=>api.library_web_background_stop(),()=>state.background_remaining>0||state.background_inflight);
+        button("Prova AI locale (campione)",async()=>{
+            aiOutput.replaceChildren();
+            const p=document.createElement("p");p.textContent="Campione Dutch Force · analisi AI locale in corso… nessun credito web utilizzato.";
+            const cancel=document.createElement("button");cancel.textContent="Interrompi AI";cancel.onclick=()=>api.library_ai_cancel();
+            aiOutput.append(p,cancel);
+            try{
+                const state=await api.library_ai_status();
+                if(!state.engine||!state.model){aiOutput.replaceChildren();addAIHelp(aiOutput);return;}
+                aiRunning=true;
+                const report=await api.library_ai_demo();
+                if(dialog.open)renderAITrial(aiOutput,report);
+            }catch(e){if(dialog.open){aiOutput.replaceChildren();const error=document.createElement("p");error.textContent=e.message;aiOutput.append(error);}}
+            finally{aiRunning=false;}
+        },()=>!state.background_remaining&&!state.background_inflight);
         button("Disconnetti",()=>api.library_web_configure("",service.value),()=>state.configured);
         const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
-        dialog.append(title,explanation,service,token,autoLabelRow,controls,status,output,close);
+        dialog.append(title,explanation,service,token,autoLabelRow,controls,status,aiOutput,output,close);
         document.body.append(dialog);dialog.showModal();render();
         const timer=setInterval(()=>{if(!busy&&dialog.open)update().catch(e=>status.textContent=e.message);},1500);
-        dialog.addEventListener("close",()=>{clearInterval(timer);token.value="";dialog.remove();},{once:true});
+        dialog.addEventListener("close",()=>{if(aiRunning)api.library_ai_cancel().catch(()=>{});clearInterval(timer);token.value="";dialog.remove();},{once:true});
         update().catch(e=>status.textContent=e.message);
     }
     function discogsReset(trackId){
