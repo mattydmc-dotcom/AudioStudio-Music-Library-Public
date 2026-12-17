@@ -93,3 +93,54 @@ class VerifiedArtworkTests(unittest.TestCase):
         cancelled = Mock(side_effect=[False,False,False,True])
         self.assertEqual(self.service.recover(self.track,cancelled=cancelled)["updated"],0)
         self.assertTrue(web_missing(self.catalog,self.track)["missing_cover"])
+
+    def test_direct_catalog_reuses_exact_discogs_release_without_extra_lookup(self):
+        self.mb.proposal.return_value=None
+        discogs=Mock()
+        discogs.exact_release_ids.return_value=["123"]
+        discogs.release.return_value={"title":"Track","year":2025,"artists":["Artist"],
+            "labels":["Example Records"],
+            "tracks":[{"title":"Track (Extended Mix)","artists":["Artist"],"duration":"6:00"}],
+            "images":[{"primary":True,"url":"https://i.discogs.com/fixture.jpg"}]}
+        image=Mock(return_value=self.data)
+        service=VerifiedArtwork(self.catalog,self.root/"covers",self.mb,self.archive,
+                                 discogs=lambda:discogs,discogs_preview=image)
+        from .metadata_overrides import effective
+        match,notes=service.resolve(effective(self.catalog,self.track),[])
+        self.assertEqual(notes,[])
+        self.assertEqual([x["provider"] for x in match],["discogs"])
+        self.assertEqual(match[0]["labels"],["Example Records"])
+        self.assertEqual(service.recover_resolved(self.track,match)["provider"],"discogs")
+        discogs.release.assert_called_once_with("123")
+        discogs.exact_release_ids.assert_called_once()
+
+    def test_direct_match_rejects_wrong_year_and_multiple_discogs_editions(self):
+        self.mb.proposal.return_value["release_year"]=2024
+        discogs=Mock()
+        discogs.exact_release_ids.return_value=["123","456"]
+        discogs.release.return_value={"title":"Track","year":2025,"artists":["Artist"],
+            "labels":["Example Records"],"tracks":[{"title":"Track (Extended Mix)","artists":["Artist"],"duration":"6:00"}]}
+        service=VerifiedArtwork(self.catalog,self.root/"covers",self.mb,self.archive,discogs=lambda:discogs)
+        from .metadata_overrides import effective
+        match,notes=service.resolve(effective(self.catalog,self.track),[])
+        self.assertEqual(match,[])
+        self.assertTrue(notes)
+        self.assertEqual(service.recover_resolved(self.track,match)["updated"],0)
+        self.archive.front.assert_not_called()
+
+    def test_direct_cover_rechecks_recording_identity(self):
+        from .metadata_overrides import effective
+        match,_=self.service.resolve(effective(self.catalog,self.track),[])
+        with self.catalog.connect() as c:
+            c.execute("UPDATE tracks SET title='Other' WHERE id=?",(self.track,))
+        self.assertEqual(self.service.recover_resolved(self.track,match)["updated"],0)
+        self.archive.front.assert_not_called()
+
+    def test_direct_discogs_search_rejects_truncated_result_set(self):
+        from .discogs_provider import DiscogsProvider
+        provider=DiscogsProvider("fixture")
+        provider._get=Mock(return_value={"pagination":{"items":4,"pages":2},"results":[{"id":1},{"id":2},{"id":3}]})
+        self.assertEqual(provider.exact_release_ids("Artist","Track (Extended Mix)"),[])
+        provider._get.return_value={"pagination":{"items":1,"pages":1},"results":[{"id":123}]}
+        self.assertEqual(provider.exact_release_ids("Artist","Track (Extended Mix)"),["123"])
+        self.assertNotIn("Extended",provider._get.call_args.args[0])

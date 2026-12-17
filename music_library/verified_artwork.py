@@ -1,5 +1,7 @@
 """Download only verified release artwork; never alter the source audio file."""
 import re
+import math
+from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -8,7 +10,7 @@ from .covers import cache_image
 from .coverart_provider import CoverArtProvider
 from .discogs_artwork import preview
 from .metadata_matching import normalize, split_title, duration_seconds
-from .metadata_overrides import effective, web_missing
+from .metadata_overrides import effective, web_missing, is_missing
 from .musicbrainz_provider import MusicBrainzProvider
 from .web_label_matching import merge_label_aliases
 
@@ -45,16 +47,16 @@ def _discogs_match(local, release):
     if not _labels_agree(local.get("label"), release.get("labels") or []):
         return False
     artist = normalize(local.get("artist"))
-    if not artist or artist not in {normalize(a) for a in release.get("artists", [])}:
+    if not artist or artist != normalize(" ".join(release.get("artists", []))):
         return False
     duration = local.get("duration")
-    if type(duration) not in (int, float) or duration <= 0:
+    if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
         return False
     matches = []
     for track in release.get("tracks", []):
         if split_title(track.get("title")) != (base, version):
             continue
-        if artist not in {normalize(a) for a in track.get("artists", [])}:
+        if artist != normalize(" ".join(track.get("artists", []))):
             continue
         seconds = duration_seconds(track.get("duration"))
         if seconds and abs(duration-seconds) <= 10:
@@ -71,6 +73,7 @@ class VerifiedArtwork:
         self.archive = archive or CoverArtProvider()
         self.discogs = discogs
         self.discogs_preview = discogs_preview or preview
+        self._catalog_retry={}
 
     def _save(self, track_id, local, data, provider, identifier, url, cancelled):
         if not data or cancelled():
@@ -104,6 +107,105 @@ class VerifiedArtwork:
                 ON CONFLICT(track_id) DO UPDATE SET provider=excluded.provider,external_id=excluded.external_id,
                 source_url=excluded.source_url,cover=excluded.cover""", (track_id, provider, identifier, url, target.name))
         return {"updated": 1, "provider": provider, "source_url": url}
+
+    def resolve(self, local, results, cancelled=lambda: False, want_cover=False):
+        """One exact structured release; no web snippets become verified data.
+
+        MusicBrainz is queried first. Discogs is a bounded fallback when the
+        user already configured it. Multiple matching editions are ambiguous.
+        """
+        matches = []
+        notes = []
+        duration = local.get("duration")
+        if type(duration) not in (int,float) or not math.isfinite(duration) or duration<=0 or cancelled():
+            return matches, notes
+        base,_=split_title(local.get("title"))
+        try:
+            if monotonic()<self._catalog_retry.get("musicbrainz",0):
+                raise RuntimeError("Attesa dopo errore MusicBrainz")
+            proposal=self.musicbrainz.proposal(local)
+            if (proposal and proposal.get("provider")=="musicbrainz"
+                and normalize(proposal.get("release_title"))==(normalize(local.get("album")) or base)
+                and (not local.get("year") or local["year"]==proposal.get("release_year"))
+                and _labels_agree(local.get("label"),proposal.get("release_labels") or [])):
+                mid=str(UUID(proposal["external_id"]))
+                matches.append({"provider":"musicbrainz","id":mid,
+                    "url":"https://musicbrainz.org/release/"+mid,
+                    "identity":{f:local.get(f) for f in ("artist","title","duration")},
+                    "album":proposal.get("release_title"),"year":proposal.get("release_year"),
+                    "labels":proposal.get("release_labels") or []})
+        except (OSError,RuntimeError,ValueError,TypeError):
+            if monotonic()>=self._catalog_retry.get("musicbrainz",0):
+                self._catalog_retry["musicbrainz"]=monotonic()+120
+            notes.append("MusicBrainz non disponibile per la verifica diretta.")
+        if not self.discogs or cancelled():
+            return matches,notes
+        # Indexed release links are just IDs to verify through the official API.
+        identifiers=list(dict.fromkeys(i for item in results if isinstance(item,dict)
+                                      if (i:=_discogs_id(item.get("url")))))
+        if len(identifiers)>3:
+            notes.append("Più edizioni Discogs candidate: recupero automatico non univoco.")
+            return matches,notes
+        try:
+            if monotonic()<self._catalog_retry.get("discogs",0):
+                raise RuntimeError("Attesa dopo errore Discogs")
+            provider=self.discogs()
+            if not provider:return matches,notes
+            if not identifiers and (not matches or want_cover):
+                identifiers=provider.exact_release_ids(local["artist"],local["title"],limit=3)
+            discogs_matches=[]
+            for identifier in identifiers:
+                if cancelled():return [],notes
+                release=provider.release(identifier)
+                if _discogs_match(local,release):
+                    discogs_matches.append({"provider":"discogs","id":identifier,
+                        "url":"https://www.discogs.com/release/"+identifier,
+                        "identity":{f:local.get(f) for f in ("artist","title","duration")},
+                        "album":release.get("title"),"year":release.get("year"),
+                        "labels":release.get("labels") or [],"release":release})
+            if len(discogs_matches)==1:
+                matches.extend(discogs_matches)
+            elif discogs_matches:
+                notes.append("Più edizioni Discogs corrispondenti: verifica manuale.")
+        except (OSError,RuntimeError,ValueError,TypeError):
+            if monotonic()>=self._catalog_retry.get("discogs",0):
+                self._catalog_retry["discogs"]=monotonic()+120
+            notes.append("Discogs non disponibile per la verifica diretta.")
+        return matches,notes
+
+    def recover_resolved(self,track_id,matches,cancelled=lambda:False):
+        """Reuse verified IDs; do not query release metadata a second time."""
+        if cancelled() or not web_missing(self.catalog,track_id)["missing_cover"]:
+            return {"updated":0}
+        local=effective(self.catalog,track_id)
+        base,_=split_title(local["title"])
+        # If both catalogs resolve, the edition facts must agree; prefer a
+        # primary Discogs image, otherwise the CAA front of the verified MB ID.
+        for match in matches:
+            if (any(local.get(f)!=v for f,v in match.get("identity",{}).items())
+                or normalize(match.get("album"))!=(normalize(local.get("album")) or base)
+                or (local.get("year") and local["year"]!=match.get("year"))
+                or not _labels_agree(local.get("label"),match.get("labels") or [])):
+                return {"updated":0}
+        for match in sorted(matches,key=lambda m:m["provider"]!="discogs"):
+            if cancelled():break
+            try:
+                if match["provider"]=="discogs":
+                    if not _discogs_match(local,match["release"]):continue
+                    images=[i for i in match["release"].get("images",[]) if i.get("primary") is True]
+                    if len(images)!=1:continue
+                    data=self.discogs_preview(images[0]["url"])
+                    url=match["url"]
+                    provider="discogs"
+                else:
+                    data=self.archive.front(match["id"])
+                    provider="coverartarchive"
+                    url="https://coverartarchive.org/release/"+match["id"]+"/front-500"
+                if data:
+                    return self._save(track_id,local,data,provider,match["id"],url,cancelled)
+            except (OSError,RuntimeError,ValueError):
+                continue
+        return {"updated":0}
 
     def recover(self, track_id, candidate=None, cancelled=lambda: False):
         if cancelled() or not web_missing(self.catalog, track_id)["missing_cover"]:

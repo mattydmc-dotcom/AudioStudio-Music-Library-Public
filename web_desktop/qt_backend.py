@@ -32,9 +32,11 @@ class DesktopBridge:
         from music_library.auto_enrichment import AutoEnrichment
         if not hasattr(self, "_auto_enrichment"):
             probe = next((str(p) for p in (ROOT / "Engine" / "ffprobe.exe", ROOT / "Engine" / "ffprobe") if p.is_file()), None) or shutil.which("ffprobe")
+            service=self._ai_completion_service()
             self._auto_enrichment = AutoEnrichment(self._library_api().model.catalog,
                     DATA / "music_library" / "covers", resolve_ffmpeg(), probe, web_session=self._web_session(),
-                    ai_completion=self._ai_completion_service())
+                    ai_completion=service,provider=service.artwork.musicbrainz,
+                    coverart_provider=service.artwork.archive)
         return self._auto_enrichment
 
     def library_enrichment_status(self):
@@ -137,7 +139,7 @@ class DesktopBridge:
             artwork = VerifiedArtwork(catalog, DATA / "music_library" / "covers",
                                       discogs=configured_discogs)
             self._ai_completion = AICompletion(catalog, self._web_session(),
-                                               self._local_ai(), artwork=artwork)
+                                               self._local_ai(), artwork=artwork,catalog_verification=True)
         return self._ai_completion
 
     def library_ai_find(self, track_id, auto_label=False):

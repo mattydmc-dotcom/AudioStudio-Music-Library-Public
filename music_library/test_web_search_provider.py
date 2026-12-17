@@ -181,7 +181,7 @@ class WebSearchTests(unittest.TestCase):
 
     def test_label_suggestions_require_batch_opt_in(self):
         data={"organic_results":[
-            {"title":"Track (Extended Mix) by Artist","link":"https://www.beatport.com/track/track/1","rich_snippet":{"top":{"extensions":["Label: Example Records"]}}},
+            {"title":"Track (Extended Mix) by Artist","link":"https://www.traxsource.com/track/1/track","rich_snippet":{"top":{"extensions":["Label: Example Records"]}}},
             {"title":"Track (Extended Mix) by Artist","link":"https://www.beatstats.com/track/track/1","snippet":"Label. Example Records. BPM 128"}]}
         session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps(data).encode()))
         session.configure("test","serpapi")

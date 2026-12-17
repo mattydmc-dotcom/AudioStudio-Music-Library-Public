@@ -6,6 +6,14 @@ from .metadata_matching import normalize,split_title
 PRIMARY_DOMAINS=("beatport.com","traxsource.com","bandcamp.com","junodownload.com","discogs.com","musicbrainz.org")
 SECONDARY_DOMAINS=("beatstats.com","trancehq.live","playednext.com","1001tracklists.com","songstats.com")
 VIDEO_DOMAINS=("youtube.com","youtu.be")
+
+def manual_only(url):
+    """Beatport links are consultable, not inputs to automatic enrichment."""
+    try:
+        host=urlsplit(url or "").hostname or ""
+    except (ValueError,TypeError):
+        return False
+    return host=="beatport.com" or host.endswith(".beatport.com")
 DOMAINS=PRIMARY_DOMAINS+SECONDARY_DOMAINS+VIDEO_DOMAINS
 JOIN_WORDS={"and","feat","ft","featuring","vs","with","x"}
 VERSION_MARKER=re.compile(r"\b(?:remix|mix|extended|original|radio edit|dub|instrumental|remaster(?:ed)?|edit|version)\b")
@@ -195,12 +203,22 @@ def suggest_labels(results,artist,title,album=""):
                                  "primary":domain in PRIMARY_DOMAINS and (exact or primary_release)})
     proposals=[]
     for group in grouped.values():
-        for result in group["results"]:
-            result["suggested_label"]=group["label"]
         sources=sorted(group["sources"],key=lambda x:(not x["primary"],not x["exact"]))
         # An authoritative catalog plus a different exact track source. A pair of
         # user videos or secondary indexes alone never triggers automatic writing.
-        agreement=any(primary!=exact for primary in group["primary_domains"] for exact in group["exact_domains"])
+        agreement=any(primary!=exact and primary!="beatport.com" and exact!="beatport.com"
+                      for primary in group["primary_domains"] for exact in group["exact_domains"])
+        # Never use a Beatport value/URL as the automatic source, even if other
+        # catalogs agree. Manual proposals can still show the indexed result.
+        if agreement:
+            permitted=[x for x in sources if x["domain"]!="beatport.com"]
+            sources=permitted+[x for x in sources if x["domain"]=="beatport.com"]
+            literal=next((x for x in group["results"] if x["url"]==sources[0]["url"]),None)
+            if literal:
+                values=explicit_labels(literal,sources[0]["domain"])
+                if len(values)==1:group["label"]=values[0]
+        for result in group["results"]:
+            result["suggested_label"]=group["label"]
         proposals.append({"label":group["label"],"sources":sources,"domain_count":len(group["domains"]),
                           "exact_count":len(group["exact_domains"]),"auto_eligible":agreement})
     proposals.sort(key=lambda x:(-x["exact_count"],-x["domain_count"]))

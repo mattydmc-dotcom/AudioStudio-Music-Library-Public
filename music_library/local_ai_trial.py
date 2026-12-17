@@ -14,7 +14,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from .metadata_matching import normalize, split_title
-from .web_label_matching import domain_for, PRIMARY_DOMAINS, JOIN_WORDS, VERSION_MARKER, phrase, album_matches, merge_label_aliases, suggest_labels, END_FIELD, RELEASE_PATHS
+from .web_label_matching import domain_for, PRIMARY_DOMAINS, JOIN_WORDS, VERSION_MARKER, phrase, album_matches, merge_label_aliases, suggest_labels, END_FIELD, RELEASE_PATHS, manual_only
 from .web_search_provider import source_url, plain
 
 MODEL_FILE="qwen2.5-1.5b-instruct-q4_k_m.gguf"
@@ -47,9 +47,35 @@ PROMPT=(
     "Never infer BPM or musical key. Do not output an invented source or URL."
 )
 
+def split_review_sources(results):
+    """Keep only validated Beatport links for human consultation."""
+    allowed, manual = [], []
+    for item in results if isinstance(results,list) else []:
+        if not isinstance(item,dict):
+            continue
+        if not manual_only(item.get("url")):
+            allowed.append(item)
+            continue
+        try:
+            url=source_url(item.get("url"))
+        except ValueError:
+            continue
+        if url not in manual:
+            manual.append(url)
+    return allowed,manual[:MAX_RESULTS]
+
+
+def empty_review(fields,manual=()):
+    return {"proposals":[],"conflicts":[],"cover_candidate":None,"rejected":0,
+            "source_count":0,"missing_count":len(fields),"candidate_count":0,
+            "selected_count":0,"unselected_candidates":[],"no_evidence":list(fields),
+            "seconds":0,"manual_sources":list(manual)}
+
+
 def prepare_review(local,results,missing,missing_cover):
     if not isinstance(results,list):
         raise ValueError("Risultati web non validi")
+    results,_=split_review_sources(results)
     fields=[f for f in FIELDS if f in missing]
     artist=plain(local.get("artist"),180)
     title=plain(local.get("title"),220)
@@ -414,10 +440,13 @@ class LocalAITrial:
             raise RuntimeError("Una prova AI è già in corso")
         try:
             self._stop.clear()
+            results,manual=split_review_sources(results)
+            if not results and manual:
+                return {**empty_review(missing,manual),"model":MODEL_FILE,"read_only":True}
             context,sources=prepare_review(local,results,missing,missing_cover)
             start=monotonic()
             result=self._infer(context,sources)
-            return {**result,"seconds":round(monotonic()-start,1),"model":MODEL_FILE,"read_only":True}
+            return {**result,"seconds":round(monotonic()-start,1),"model":MODEL_FILE,"read_only":True,"manual_sources":manual}
         finally:
             self._running.release()
 

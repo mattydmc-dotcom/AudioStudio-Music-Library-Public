@@ -5,12 +5,55 @@ from threading import Lock, Event
 from uuid import uuid4
 
 from .metadata_overrides import WEB_FIELDS, apply, effective, is_missing, web_missing
+from .metadata_matching import normalize
+from .web_label_matching import merge_label_aliases, alias_keys
+from .local_ai_trial import split_review_sources, empty_review
+
+
+def _merge_verified(report, matches, fields):
+    """Structured catalog facts outrank a snippet, not a conflicting value."""
+    all_options=report["proposals"]+[p for c in report["conflicts"] for p in c["options"]]+report.get("unselected_candidates",[])
+    next_id=max((p.get("id",0) for p in all_options+[report.get("cover_candidate") or {}]),default=0)+1
+    for field in fields:
+        direct=[]
+        for match in matches:
+            if field=="label":
+                labels=merge_label_aliases([x for x in match.get("labels",[]) if isinstance(x,str) and x.strip()])
+                value=labels[0] if len(labels)==1 else ""
+            elif field=="year":
+                year=match.get("year")
+                value=str(year) if type(year) is int and 1900<=year<=2100 else ""
+            elif field=="album":
+                value=match.get("album")
+            else:
+                continue
+            if not isinstance(value,str) or not value.strip() or len(value)>200:
+                continue
+            direct.append({"id":next_id,"field":field,"value":value,"evidence":"Scheda catalogo verificata",
+                "url":match["url"],"source_title":match["album"],"verified_catalog":True,
+                "support_count":1,"domains":[match["provider"]]})
+            next_id+=1
+        if not direct:continue
+        options=direct+[p for p in all_options if p["field"]==field]
+        unique={}
+        mapping,_=alias_keys([p["value"] for p in options]) if field=="label" else ({},{})
+        for p in options:
+            key=normalize(p["value"])
+            unique.setdefault(mapping.get(key,key),p)
+        unique=list(unique.values())
+        report["proposals"]=[p for p in report["proposals"] if p["field"]!=field]
+        report["conflicts"]=[c for c in report["conflicts"] if c["field"]!=field]
+        report["unselected_candidates"]=[p for p in report.get("unselected_candidates",[]) if p["field"]!=field]
+        report["no_evidence"]=[f for f in report.get("no_evidence",[]) if f!=field]
+        if len(unique)==1:report["proposals"].append(unique[0])
+        else:report["conflicts"].append({"field":field,"options":unique})
 
 
 class AICompletion:
-    def __init__(self, catalog, web, ai, artwork=None):
+    def __init__(self, catalog, web, ai, artwork=None, catalog_verification=False):
         self.catalog, self.web, self.ai = catalog, web, ai
         self.artwork = artwork
+        self.catalog_verification = catalog_verification
         self._lock = Lock()
         self._cancel = Event()
         self._pending_lock = Lock()
@@ -48,7 +91,7 @@ class AICompletion:
             return {"updated": 0}
         return apply(self.catalog, {"provider": "web", "external_id": "web",
             "source_url": options[0]["url"], "track_id": track_id,
-            "identity": {f: row[f] for f in ("artist", "title", "album", "duration")},
+            "identity": {f: row[f] for f in ("artist", "title", "album", "duration", "year", "label")},
             "changes": changes}, [c["field"] for c in changes])
 
     def find(self, track_id, auto_label=False, stopped=None):
@@ -76,21 +119,36 @@ class AICompletion:
             response = self.web.search(row["artist"], row["title"], row.get("album") or "")
             if cancelled():
                 raise RuntimeError("Analisi interrotta")
-            if not response["results"]:
-                return {"no_results": True, "saved": [], "remaining": response["remaining"]}
-            report = self.ai.review(row, response["results"], fields, missing["missing_cover"])
+            results,manual=split_review_sources(response["results"])
+            matches,notes=[],[]
+            if auto_label and self.artwork and self.catalog_verification:
+                matches,notes=self.artwork.resolve(row,response["results"],cancelled,missing["missing_cover"])
+            if cancelled():
+                raise RuntimeError("Analisi interrotta")
+            if not response["results"] and not matches:
+                return {"no_results":True,"saved":[],"remaining":response["remaining"]}
+            try:
+                report=self.ai.review(row,results,fields,missing["missing_cover"]) if results else empty_review(fields)
+            except (RuntimeError,ValueError,OSError) as exc:
+                if cancelled() or not matches:raise
+                report={**empty_review(fields),"ai_error":str(exc)}
+            report["manual_sources"]=manual
+            if notes:report["catalog_notes"]=notes
+            if matches:_merge_verified(report,matches,fields)
             if cancelled():
                 raise RuntimeError("Analisi interrotta")
             saved = []
-            if auto_label and not report.get("ai_error") and not report.get("rejected"):
+            if auto_label:
                 # Label aliases have their own stricter matcher. Other fields
                 # require independent source domains and a unique AI-selected value.
                 safe = [p for p in report["proposals"]
                         if p["field"] in fields
-                        and (p.get("corroborated") is True if p["field"] == "label"
-                             else len(set(p.get("domains", []))) >= 2
-                             and p.get("support_count", 0) >= 2
-                             and bool(p.get("exact_domains")))
+                        and (p.get("verified_catalog") is True or
+                             (not report.get("ai_error") and not report.get("rejected") and
+                              (p.get("corroborated") is True if p["field"] == "label"
+                               else len(set(p.get("domains", []))) >= 2
+                               and p.get("support_count", 0) >= 2
+                               and bool(p.get("exact_domains")))))
                         and not any(c["field"] == p["field"] for c in report["conflicts"])]
                 if safe:
                     self._apply(track_id, row, safe)
@@ -99,15 +157,18 @@ class AICompletion:
                     # but must not adopt unrelated concurrent edits from the catalog.
                     row = dict(row)
                     for p in safe:
-                        if p["field"] == "album":
-                            row["album"] = p["value"]
+                        row[p["field"]]=int(p["value"]) if p["field"]=="year" else p["value"]
                     report["proposals"] = [p for p in report["proposals"] if p not in safe]
-            if auto_label and missing["missing_cover"] and self.artwork and not report.get("ai_error") and not report.get("rejected"):
+            if auto_label and missing["missing_cover"] and self.artwork and (self.catalog_verification or
+                    (not report.get("ai_error") and not report.get("rejected"))):
                 if any(c["field"] in ("album", "year", "label") for c in report["conflicts"]):
                     report["cover_status"] = "Copertina non modificata: release da verificare."
                 else:
                     try:
-                        artwork = self.artwork.recover(track_id, report.get("cover_candidate"), cancelled)
+                        if self.catalog_verification:
+                            artwork=self.artwork.recover_resolved(track_id,matches,cancelled)
+                        else:
+                            artwork=self.artwork.recover(track_id,report.get("cover_candidate"),cancelled)
                         if artwork.get("updated"):
                             report["cover_saved"] = artwork
                             report["cover_candidate"] = None

@@ -50,6 +50,28 @@ class DiscogsProvider:
                 "styles":item.get("style",[])})
         return results
 
+    def exact_release_ids(self,artist,title,limit=3):
+        """Bounded automatic lookup; no broad fallback or truncated list."""
+        if not artist.strip() or not title.strip() or not 1<=limit<=5:
+            return []
+        base,_=split_title(title)
+        if not base:return []
+        data=self._get("/database/search?"+urlencode({"type":"release",
+            "artist":artist,"track":base,"per_page":limit}))
+        page=data.get("pagination") or {}
+        results=data.get("results")
+        total=page.get("items")
+        if (type(total) is not int or not isinstance(results,list)
+                or total!=len(results) or total>limit or page.get("pages",0)>1):
+            return []
+        ids=[]
+        for item in results:
+            identifier=item.get("id") if isinstance(item,dict) else None
+            if type(identifier) is not int or identifier<=0 or len(str(identifier))>12:
+                return []
+            if str(identifier) not in ids:ids.append(str(identifier))
+        return ids
+
     def _get(self, endpoint):
         request = Request("https://api.discogs.com"+endpoint, headers={
             "Authorization":"Discogs token="+self._token,

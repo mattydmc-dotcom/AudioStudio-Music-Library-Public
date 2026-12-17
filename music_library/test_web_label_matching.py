@@ -19,7 +19,7 @@ class WebLabelTests(unittest.TestCase):
                 self.assertEqual(len(labels),1)
                 self.assertEqual(labels[0]["label"],label)
                 self.assertEqual(labels[0]["exact_count"],2)
-                self.assertTrue(labels[0]["auto_eligible"])
+                self.assertFalse(labels[0]["auto_eligible"])
                 self.assertEqual(found[0]["suggested_label"],label)
 
     def test_mismatch_and_untrusted_result(self):
@@ -70,7 +70,7 @@ class WebLabelTests(unittest.TestCase):
         self.assertEqual(labels[0]["label"],"High Contrast Recordings (Be Yourself Music)")
         self.assertEqual(labels[0]["domain_count"],2)
         self.assertEqual(labels[0]["exact_count"],1)
-        self.assertTrue(labels[0]["auto_eligible"])
+        self.assertFalse(labels[0]["auto_eligible"])
         self.assertEqual(labels[0]["sources"][0]["domain"],"beatport.com")
         self.assertTrue(all(r["suggested_label"]==labels[0]["label"] for r in found))
 
@@ -102,3 +102,13 @@ class WebLabelTests(unittest.TestCase):
         _,labels=suggest_labels(entries,"Artist","Track")
         self.assertEqual(len(labels),3)
         self.assertTrue(all(not label["auto_eligible"] for label in labels))
+
+    def test_beatport_never_acts_as_automatic_source_with_other_catalogs(self):
+        manual=result("Track (Extended Mix) by Artist [Example Records]","","beatport.com")
+        catalog=result("Track (Extended Mix) by Artist","Label: Example Records","traxsource.com")
+        secondary=result("Track (Extended Mix) by Artist","Label: Example Records","beatstats.com")
+        _,labels=suggest_labels([manual,catalog],"Artist","Track (Extended Mix)")
+        self.assertFalse(labels[0]["auto_eligible"])
+        _,labels=suggest_labels([manual,catalog,secondary],"Artist","Track (Extended Mix)")
+        self.assertTrue(labels[0]["auto_eligible"])
+        self.assertEqual(labels[0]["sources"][0]["domain"],"traxsource.com")

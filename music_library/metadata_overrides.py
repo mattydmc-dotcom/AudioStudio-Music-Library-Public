@@ -41,7 +41,7 @@ def apply(catalog, proposal, fields):
         if row is None:
             raise ValueError("Brano non presente")
         identity=proposal.get("identity",{})
-        if not isinstance(identity,dict) or not set(identity)<={"artist","title","album","duration"}:
+        if not isinstance(identity,dict) or not set(identity)<={"artist","title","album","duration","year","label"}:
             raise ValueError("Identità del brano non valida")
         for field,expected in identity.items():
             previous=c.execute("SELECT value FROM metadata_overrides WHERE track_id=? AND field=?",(proposal["track_id"],field)).fetchone()

@@ -225,7 +225,7 @@ class AutoEnrichmentTests(unittest.TestCase):
         from .web_search_provider import WebSearchSession
         import json
         self.auto.web_session=WebSearchSession(lambda *a,**kw:io.BytesIO(json.dumps({"organic_results":[
-            {"title":"Track by Artist [Example Records]","link":"https://www.beatport.com/track/track/1"},
+            {"title":"Track by Artist","link":"https://www.traxsource.com/track/1/track","snippet":"Label: Example Records"},
             {"title":"Track by Artist","link":"https://www.beatstats.com/track/track/1","snippet":"Label: Example Records · BPM 128"}]}).encode()))
         self.auto.web_session.configure("test","serpapi")
         self.auto.web_session.background_start(1,auto_label=True)
@@ -234,7 +234,7 @@ class AutoEnrichmentTests(unittest.TestCase):
         self.assertEqual(self.auto.web_session.status()["auto_label_count"],1)
         with self.catalog.connect() as c:
             rows=c.execute("SELECT field,provider,source_url FROM metadata_overrides WHERE track_id=?",(self.track,)).fetchall()
-            self.assertEqual([tuple(row) for row in rows],[("label","web","https://www.beatport.com/track/track/1")])
+            self.assertEqual([tuple(row) for row in rows],[("label","web","https://www.traxsource.com/track/1/track")])
         self.assertFalse(self.auto.web_session.automatic_label(self.track,"Artist","Track",""))
         # Start a new session: known label remains untouched and is not counted again.
         self.auto.web_session.configure("new-key","serpapi")

@@ -433,9 +433,16 @@ function startMusicLibrary() {
     function renderAITrial(container,report){
         container.replaceChildren();
         const summary=document.createElement("p");
-        summary.textContent="AI locale · "+report.source_count+" fonti · "+report.seconds+" s · "+(report.candidate_count??report.proposals.length)+" candidati estratti · "+(report.selected_count??report.proposals.length)+" selezionati dall'AI · "+report.rejected+" ID non validi. "+(report.saved?.length?report.saved.length+" campi salvati automaticamente.":"Nessun dato salvato.");
+        summary.textContent=(report.saved?.some(p=>p.verified_catalog)?"Catalogo verificato e AI locale · ":"AI locale · ")+report.source_count+" fonti · "+report.seconds+" s · "+(report.candidate_count??report.proposals.length)+" candidati estratti · "+(report.selected_count??report.proposals.length)+" selezionati dall'AI · "+report.rejected+" ID non validi. "+(report.saved?.length?report.saved.length+" campi salvati automaticamente.":"Nessun dato salvato.");
         container.append(summary);
         const names={album:"Release",label:"Etichetta",genre:"Genere",year:"Anno",cover:"Pagina candidata per la copertina"};
+        for(const note of report.catalog_notes||[]){const p=document.createElement("p");p.textContent=note;container.append(p);}
+        if(report.manual_sources?.length){
+            const p=document.createElement("p");p.textContent="Beatport: riferimenti consultabili separatamente, non utilizzati dall’AI.";container.append(p);
+            for(const url of report.manual_sources){
+                const b=document.createElement("button");b.textContent="Apri Beatport";b.onclick=()=>api.library_web_open(url).catch(e=>{p.textContent=e.message;});container.append(b);
+            }
+        }
         if(report.ai_error){const p=document.createElement("p");p.textContent="Risposta AI non valida: "+report.ai_error;container.append(p);}
         function show(proposal,parent){
             const row=document.createElement("p");
@@ -466,7 +473,7 @@ function startMusicLibrary() {
         if(report.no_evidence?.length){
             const p=document.createElement("p");p.textContent="Nessuna evidenza disponibile nelle fonti per: "+report.no_evidence.map(f=>names[f]||f).join(", ")+". Non è un'incongruenza.";container.append(p);
         }
-        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate&&!report.cover_saved&&!report.unselected_candidates?.length){
+        if(!report.proposals.length&&!report.conflicts.length&&!report.cover_candidate&&!report.cover_saved&&!report.saved?.length&&!report.unselected_candidates?.length){
             const p=document.createElement("p");p.textContent="Nessuna proposta supportata dalle evidenze.";
             container.append(p);
         }
@@ -570,7 +577,7 @@ function startMusicLibrary() {
         },apiControls,()=>configured&&remaining>0);
         const autoLabel=document.createElement("input");autoLabel.type="checkbox";
         const autoLabelOption=document.createElement("label");
-        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Con l’AI, salva metadati e copertine mancanti verificati (Discogs e MusicBrainz/Cover Art Archive)"));
+        autoLabelOption.style.display="block";autoLabelOption.append(autoLabel,document.createTextNode(" Salva metadati e copertine mancanti da cataloghi verificati e AI (Discogs e MusicBrainz/Cover Art Archive)"));
         function showAICompletion(report){
             renderAITrial(aiOutput,report);
             for(const saved of report.saved||[]){
@@ -614,7 +621,7 @@ function startMusicLibrary() {
         button("Cerca e analizza con AI",async()=>{
             aiOutput.replaceChildren();results.replaceChildren();lastResults=[];
             status.textContent="Ricerca e analisi AI del brano in corso… (una richiesta web)";
-            const p=document.createElement("p");p.textContent="Ricerca in rete e interpretazione locale. Se autorizzato, verifica anche la copertina nei cataloghi musicali.";
+            const p=document.createElement("p");p.textContent="Ricerca in rete, verifica della release nei cataloghi autorizzati e interpretazione locale. Beatport è consultabile separatamente.";
             const cancel=document.createElement("button");cancel.textContent="Interrompi AI";cancel.onclick=()=>{cancel.disabled=true;api.library_ai_cancel().catch(e=>{p.textContent=e.message;});};
             aiOutput.append(p,cancel);
             aiRunning=true;

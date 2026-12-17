@@ -15,6 +15,7 @@ class AICompletionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.catalog = Catalog(Path(tmp.name) / "catalog.sqlite")
         local, self.results = demo_data()
+        self.results[0]["url"]="https://artist.bandcamp.com/album/fixture"
         self.track = self.catalog.add_track(local["title"], Path(tmp.name)/"track.mp3",
                                             artist=local["artist"], digest="track")
         self.web = Mock()
@@ -157,7 +158,7 @@ class AICompletionTests(unittest.TestCase):
              "url":"https://www.traxsource.com/title/1234/another-day-another-riff"},
             {"title":"Dutch Force - Another Day Another Riff (Extended Mix)",
              "description":"Release Date: 2025-12-11",
-             "url":"https://www.beatport.com/track/another-day-another-riff/123"}])
+             "url":"https://www.junodownload.com/products/fixture/123/"}])
         report = self.service.find(self.track,True)
         self.assertNotIn("year",[p["field"] for p in report["saved"]])
         self.assertEqual({p["value"] for c in report["conflicts"] if c["field"]=="year"
@@ -209,3 +210,67 @@ class AICompletionTests(unittest.TestCase):
         self.assertIsNone(self.service.pending(other))
         self.assertEqual(self.service.pending(self.track)["review_id"],first["review_id"])
         self.assertEqual(self.service.confirm(self.track,first["review_id"],[p["id"] for p in first["proposals"]]),{"updated":3})
+
+    def test_exact_catalog_single_source_saves_even_without_ai_snippets(self):
+        from .verified_artwork import VerifiedArtwork
+        from io import BytesIO
+        from PIL import Image
+        artwork_data=BytesIO()
+        Image.new("RGB",(32,32),"blue").save(artwork_data,"JPEG")
+        mb,archive=Mock(),Mock()
+        mb.proposal.return_value={"provider":"musicbrainz","external_id":"76df3287-6cda-33eb-8e9a-044b5e15ffdd",
+            "release_title":"Another Day Another Riff","release_year":2026,"release_labels":["Example Records"]}
+        archive.front.return_value=artwork_data.getvalue()
+        with self.catalog.connect() as c:
+            c.execute("UPDATE tracks SET album='Another Day Another Riff',year=2026,duration=360,genre='Trance' WHERE id=?",(self.track,))
+        self.service.artwork=VerifiedArtwork(self.catalog,Path(self.catalog.path).parent/"covers",mb,archive)
+        self.service.catalog_verification=True
+        beatport="https://www.beatport.com/release/fixture/123"
+        self.web.search.return_value={"results":[{"title":"Test","description":"Label: Unverified","url":beatport}],"remaining":49}
+        report=self.service.find(self.track,True)
+        self.ai.review.assert_not_called()
+        self.assertEqual(report["manual_sources"],[beatport])
+        self.assertEqual([p["value"] for p in report["saved"]],["Example Records"])
+        self.assertTrue(report["saved"][0]["verified_catalog"])
+        self.assertEqual(report["cover_saved"]["provider"],"coverartarchive")
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Example Records")
+        self.assertEqual(effective(self.catalog,self.track)["genre"],"Trance")
+        mb.proposal.assert_called_once()
+        archive.front.assert_called_once()
+
+    def test_catalog_conflicts_with_indexed_option_and_does_not_save_cover(self):
+        self.service.artwork=Mock()
+        self.service.catalog_verification=True
+        self.service.artwork.resolve.return_value=([{"provider":"musicbrainz","id":"fixture",
+            "url":"https://musicbrainz.org/release/76df3287-6cda-33eb-8e9a-044b5e15ffdd",
+            "album":"Another Day Another Riff","year":2026,"labels":["Other Records"]}],[])
+        report=self.service.find(self.track,True)
+        self.assertEqual({p["value"] for c in report["conflicts"] if c["field"]=="label" for p in c["options"]},
+                         {"Other Records","High Contrast Recordings (Be Yourself Music)"})
+        self.assertNotIn("label",[p["field"] for p in report["saved"]])
+        self.service.artwork.recover_resolved.assert_not_called()
+        self.assertEqual(effective(self.catalog,self.track)["label"],"")
+
+    def test_catalog_is_opt_in_and_beatport_not_passed_to_ai(self):
+        self.service.artwork=Mock()
+        self.service.catalog_verification=True
+        beatport="https://www.beatport.com/release/fixture/123"
+        self.results.append({"title":"Untrusted","description":"Label: Other Records","url":beatport})
+        report=self.service.find(self.track,False)
+        self.service.artwork.resolve.assert_not_called()
+        self.assertEqual(report["manual_sources"],[beatport])
+        self.assertTrue(all(x["url"]!=beatport for x in self.ai.review.call_args.args[1]))
+        self.assertEqual(report["saved"],[])
+
+    def test_single_catalog_empty_web_result_still_completes_metadata(self):
+        self.service.artwork=Mock()
+        self.service.catalog_verification=True
+        self.service.artwork.resolve.return_value=([{"provider":"musicbrainz","id":"fixture",
+            "url":"https://musicbrainz.org/release/76df3287-6cda-33eb-8e9a-044b5e15ffdd",
+            "album":"Another Day Another Riff","year":2026,"labels":["Example Records"]}],[])
+        self.service.artwork.recover_resolved.return_value={"updated":0}
+        self.web.search.return_value={"results":[],"remaining":49}
+        report=self.service.find(self.track,True)
+        self.ai.review.assert_not_called()
+        self.assertEqual({p["field"] for p in report["saved"]},{"album","year","label"})
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Example Records")

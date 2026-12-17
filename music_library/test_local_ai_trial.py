@@ -8,6 +8,7 @@ from .local_ai_trial import LocalAITrial, prepare_review, validate_review, demo_
 class LocalAITrialTests(unittest.TestCase):
     def setUp(self):
         self.local,self.results=demo_data()
+        self.results[0]["url"]="https://artist.bandcamp.com/album/fixture"
         self.context,self.sources=prepare_review(self.local,self.results,["label","year","genre"],True)
 
     def test_evidence_and_cover_page_only(self):
@@ -53,7 +54,7 @@ class LocalAITrialTests(unittest.TestCase):
 
     def test_wrong_version_and_unknown_evidence_rejected(self):
         context,sources=prepare_review(self.local,[{"title":"Dutch Force Another Day Another Riff (Radio Edit)",
-             "description":"Label: Example Records","url":"https://www.beatport.com/track/track/1"}],["label"],True)
+             "description":"Label: Example Records","url":"https://www.traxsource.com/track/123/fixture"}],["label"],True)
         r=validate_review(json.dumps({"fields":[{"field":"label","value":"Example Records","source":1,
                           "evidence":"Label: Example Records"}],"cover_source":1}),context,sources)
         self.assertEqual(r["proposals"],[])
@@ -102,7 +103,7 @@ class LocalAITrialTests(unittest.TestCase):
     def test_candidates_never_include_known_fields_or_wrong_mix(self):
         context,sources=prepare_review(self.local,[{"title":"Dutch Force Another Day Another Riff (Radio Edit)",
              "description":"Label: Example Records. Genre: Trance. Release Date: 2026-12-11",
-             "url":"https://www.beatport.com/track/track/1"}],["label","bpm"],True)
+             "url":"https://www.traxsource.com/track/123/fixture"}],["label","bpm"],True)
         self.assertEqual(prepare_candidates(context,sources),[])
         context,sources=prepare_review(self.local,self.results,["year"],False)
         self.assertEqual([x["field"] for x in prepare_candidates(context,sources)],["year"])
@@ -161,6 +162,17 @@ class LocalAITrialTests(unittest.TestCase):
     def test_track_page_with_wrong_mix_only_in_snippet_is_excluded(self):
         results=[{"title":"Dutch Force - Another Day Another Riff",
                   "description":"Radio Edit. Genre: Trance. Release Date: 2025-01-01",
-                  "url":"https://www.beatport.com/track/another-day-another-riff/123"}]
+                  "url":"https://www.traxsource.com/track/123/fixture"}]
         context,sources=prepare_review(self.local,results,["year","genre"],False)
         self.assertEqual(prepare_candidates(context,sources),[])
+
+    def test_beatport_only_is_a_link_and_never_reaches_inference(self):
+        local,results=demo_data()
+        with tempfile.TemporaryDirectory() as root:
+            trial=LocalAITrial(Path(root))
+            with patch.object(trial,"_infer") as infer:
+                report=trial.review(local,results[:1],["label"],True)
+                infer.assert_not_called()
+            self.assertEqual(report["manual_sources"],[results[0]["url"]])
+            self.assertEqual(report["proposals"],[])
+            self.assertEqual(report["source_count"],0)
