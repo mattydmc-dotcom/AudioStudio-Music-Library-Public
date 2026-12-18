@@ -145,7 +145,7 @@ def recognize(file,engine):
         raise RuntimeError("OCR locale non disponibile o non riuscito") from exc
 
 
-def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"):
+def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats", diagnostics=None):
     """Read an isolated single-release card, reject ambiguous editions."""
     text_img=ImageOps.grayscale(crop(image,text_box))
     if text_img.resize((1,1)).getpixel((0,0))<100: # dark background
@@ -158,6 +158,8 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
         file=Path(temp)/"card.png"
         text_img.save(file)
         text=recognize(file,engine)
+    if diagnostics is not None:
+        diagnostics.append(text[:600])
     # A release title alone cannot prove a particular album track or remix. Only
     # propose single releases whose displayed title agrees with the actual track.
     if source=="elektrobeats" and not any(line.strip()=="Type: Single" for line in text.splitlines()):
@@ -175,10 +177,15 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
         data=parse_text(source,text,local["artist"],titles[0])
         data["_mix_unverified"]=True
     if source=="beatport":
-        # The release header does not prove which mix is present. Require
-        # both visible fields before even suggesting a personal-use match.
-        if not data.get("label") or not data.get("year"):
-            raise ValueError("Etichetta o data non leggibile")
+        # The release header does not prove which mix is present. Only
+        # propose reliable fields. If the year already exists, an unreadable
+        # date must not prevent a verified identity and readable new label.
+        if not data.get("label") and not data.get("year"):
+            raise ValueError("Etichetta e data non leggibili")
+        if not data.get("label") and is_missing(local.get("label")):
+            raise ValueError("Etichetta non leggibile")
+        if not data.get("year") and is_missing(local.get("year")):
+            raise ValueError("Data non leggibile")
         data["_mix_unverified"]=True
     if local.get("album") and normalize(local["album"])!=normalize(data["album"]):
         raise ValueError("Release diversa da quella già presente")

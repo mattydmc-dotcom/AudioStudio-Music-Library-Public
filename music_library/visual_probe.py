@@ -36,14 +36,32 @@ def parse_text(source, text, artist, release):
         result = {"album":lines[0], "artist":lines[1]}
         keys = {"Data di uscita":"date", "Released":"date", "Release Date":"date",
                 "Etichetta":"label", "Label":"label", "Catalogo":"catalog", "Catalog":"catalog"}
-        for line in lines[2:]:
-            for key, field in keys.items():
-                match = re.fullmatch(re.escape(key)+r"[: ]+(.+)",line)
+        patterns=[(re.compile(r"^"+r"\s+".join(map(re.escape,key.split()))+
+                     r"(?:\s*:\s*|\s+|$)(.*)$",re.I),field)
+                  for key,field in keys.items()]
+        def field_line(line):
+            for pattern,field in patterns:
+                match=pattern.fullmatch(line)
                 if match:
-                    if field in result:
-                        raise ValueError("Campo ripetuto: isolare una release.")
-                    result[field] = match[1].strip()
-                    break
+                    return field,match[1].strip()
+            return None
+        index=2
+        seen=set()
+        while index<len(lines):
+            match=field_line(lines[index])
+            index+=1
+            if not match:
+                continue
+            field,value=match
+            if field in seen:
+                raise ValueError("Campo ripetuto: isolare una release.")
+            seen.add(field)
+            # WinRT OCR can place the visible key and value on separate lines.
+            if not value and index<len(lines) and not field_line(lines[index]):
+                value=lines[index]
+                index+=1
+            if value:
+                result[field]=value
     else:
         raise ValueError("Fonte non supportata")
     def artist_key(value):
@@ -53,6 +71,12 @@ def parse_text(source, text, artist, release):
             normalize(result.get("album")) != normalize(release)):
         raise ValueError("La release non corrisponde esattamente all'identità richiesta.")
     date = result.get("date","")
+    if source=="beatport":
+        # Only normalize whitespace surrounding visible date separators.
+        # Never change label characters or guess missing digits.
+        date=re.sub(r"\s*[-–—]\s*","-",date)
+        date=re.sub(r"\s*\.\s*",".",date)
+        if date:result["date"]=date
     for fmt in ("%Y-%m-%d","%d.%m.%Y"):
         try:
             result["year"] = datetime.strptime(date,fmt).year

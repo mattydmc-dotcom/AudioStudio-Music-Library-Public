@@ -99,6 +99,16 @@ class VisualMetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine","beatport")
 
+    @patch("music_library.visual_metadata.recognize",return_value="Track\nArtist\nEtichetta\nExact Label")
+    def test_existing_year_not_required_again_and_diagnostics(self,ocr):
+        diagnostics=[]
+        local={**self.local,"year":2026}
+        data,_=read_pixels(self.image,(182,0,400,180),(0,0,180,180),
+                          local,"engine","beatport",diagnostics)
+        self.assertEqual(data["label"],"Exact Label")
+        self.assertNotIn("year",data)
+        self.assertEqual(diagnostics,[ocr.return_value])
+
     def test_viewport_geometry_scales_for_high_dpi(self):
         g={"viewport":[400,200],"cover":[0,0,180,180],"text":[182,0,400,180]}
         self.assertEqual(locate_boxes(g,(800,400)),((364,0,800,360),(0,0,360,360)))

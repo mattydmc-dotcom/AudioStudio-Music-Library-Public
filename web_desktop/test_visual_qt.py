@@ -12,6 +12,31 @@ from qt_visual_lookup import _javascript,_snapshot,GEOMETRY_SCRIPT,SCROLL_SCRIPT
 from music_library.visual_metadata import locate_boxes,read_pixels,ocr_engine
 
 class VisualQtTests(unittest.TestCase):
+    def test_visual_channel_returns_before_nested_gui_work(self):
+        app=QApplication.instance() or QApplication([])
+        from qt_channel import AudioChannel
+        class Backend:
+            def library_visual_find(self,track_id):
+                return {"track":track_id}
+        channel=AudioChannel(Backend())
+        responses=[]
+        loop=QEventLoop()
+        def received(identifier,payload):
+            responses.append((identifier,payload))
+            loop.quit()
+        channel.completed.connect(received)
+        try:
+            channel.invoke("1","library_visual_find",'["sample"]')
+            self.assertFalse(responses,"GUI must not block inside WebChannel slot")
+            QTimer.singleShot(2000,loop.quit)
+            loop.exec()
+            self.assertEqual(len(responses),1)
+            import json
+            self.assertEqual(json.loads(responses[0][1]),{"ok":True,"value":{"track":"sample"}})
+        finally:
+            channel.workers.shutdown()
+            channel.controls.shutdown()
+
     def test_localized_navigation_and_diagnostics_api(self):
         app=QApplication.instance() or QApplication([])
         from PySide6.QtCore import QUrl

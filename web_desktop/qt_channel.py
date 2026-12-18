@@ -1,6 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, Signal, Slot, QTimer
 
 METHODS = frozenset("""
 discogs_verify discogs_configure discogs_restore discogs_status discogs_disconnect discogs_search discogs_candidates discogs_confirm discogs_reset discogs_artwork_preview
@@ -39,7 +39,11 @@ class AudioChannel(QObject):
             args = json.loads(raw_args)
             if method not in METHODS or not isinstance(args, list):
                 raise ValueError("Richiesta non valida")
-            if method in GUI_METHODS:
+            if method=="library_visual_find":
+                # Return from the WebChannel slot before starting its nested
+                # loading/dialog loops, allowing Chromium IPC to progress.
+                QTimer.singleShot(0,lambda:self._execute(request_id,method,args))
+            elif method in GUI_METHODS:
                 self._execute(request_id, method, args)
             else:
                 pool = self.controls if method in CONTROL_METHODS else self.workers

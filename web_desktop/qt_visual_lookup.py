@@ -299,6 +299,9 @@ def consult_clipboard(parent,local,engine):
     layout.addWidget(address)
     feedback=QLabel("")
     feedback.setWordWrap(True)
+    from PySide6.QtCore import Qt
+    feedback.setTextFormat(Qt.TextFormat.PlainText)
+    feedback.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     layout.addWidget(feedback)
     buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel,dialog)
     read=buttons.addButton("Leggi screenshot",QDialogButtonBox.ButtonRole.ActionRole)
@@ -314,6 +317,7 @@ def consult_clipboard(parent,local,engine):
         if qimage.isNull():
             feedback.setText("Nessuna immagine negli appunti. Usa Win+Maiusc+S per ritagliarla.")
             return
+        diagnostic=[]
         try:
             text_box,cover_box=screenshot_header_boxes((qimage.width(),qimage.height()))
             buffer=QBuffer()
@@ -324,7 +328,7 @@ def consult_clipboard(parent,local,engine):
             read.setEnabled(False)
             feedback.setText("Lettura locale in corso…")
             with ThreadPoolExecutor(max_workers=1) as pool:
-                future=pool.submit(read_pixels,image,text_box,cover_box,local,engine,"beatport")
+                future=pool.submit(read_pixels,image,text_box,cover_box,local,engine,"beatport",diagnostic)
                 while not future.done():
                     _wait(100)
                 if not dialog.isVisible():
@@ -333,7 +337,8 @@ def consult_clipboard(parent,local,engine):
             result.append((data,cover,url.split("?",1)[0].split("#",1)[0]))
             dialog.accept()
         except (ValueError,RuntimeError,OSError) as exc:
-            feedback.setText(str(exc)+" — verifica il ritaglio o la corrispondenza del brano.")
+            feedback.setText(str(exc)+" — verifica il ritaglio o la corrispondenza del brano."
+                             +("\n\nTesto letto (solo locale):\n"+diagnostic[0] if diagnostic else ""))
         finally:
             read.setEnabled(True)
     read.clicked.connect(capture)

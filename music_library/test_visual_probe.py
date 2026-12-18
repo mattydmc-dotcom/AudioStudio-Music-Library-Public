@@ -12,6 +12,20 @@ class VisualProbeTests(unittest.TestCase):
     def test_beatport_italian_header(self):
         text="A release\nArtist\nData di uscita 2026-12-11\nEtichetta Label™\nCatalogo ABC123"
         self.assertEqual(parse_text("beatport",text,"Artist","A release")["label"],"Label™")
+    def test_beatport_line_breaks_and_date_whitespace(self):
+        text="Track\nArtist\nDATA   DI USCITA\n2026 - 12 – 11\nETICHETTA\nExact Label™\nCatalogo\nABC123"
+        row=parse_text("beatport",text,"Artist","Track")
+        self.assertEqual(row["label"],"Exact Label™")
+        self.assertEqual(row["year"],2026)
+        self.assertEqual(row["date"],"2026-12-11")
+        self.assertEqual(row["catalog"],"ABC123")
+
+    def test_beatport_split_key_never_taken_as_value(self):
+        row=parse_text("beatport","Track\nArtist\nEtichetta\nCatalogo ABC123","Artist","Track")
+        self.assertNotIn("label",row)
+        with self.assertRaises(ValueError):
+            parse_text("beatport","Track\nArtist\nEtichetta Exact\nEtichetta\nOther","Artist","Track")
+
     def test_mismatch_and_multiple_releases_rejected(self):
         text="Artist: A\nTitle: Track (Club Remix)\nLabel: A"
         with self.assertRaises(ValueError):
