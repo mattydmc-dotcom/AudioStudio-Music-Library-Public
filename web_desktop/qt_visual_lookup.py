@@ -1,5 +1,6 @@
 """Isolated visible browser for personal, user-initiated catalogue consultation."""
 import io
+import json
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import QBuffer, QIODevice, QEventLoop, QTimer, QUrl
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel
@@ -78,7 +79,7 @@ def _javascript(page,script,dialog,timeout=3000):
     def received(value):
         result.append(value)
         loop.quit()
-    page.runJavaScript(script,received)
+    page.runJavaScript('JSON.stringify(('+script.strip()+'))',received)
     QTimer.singleShot(timeout,loop.quit)
     dialog.finished.connect(loop.quit)
     if not result and dialog.isVisible():
@@ -88,7 +89,10 @@ def _javascript(page,script,dialog,timeout=3000):
         raise LookupUnavailable("Consultazione interrotta")
     if not result:
         raise LookupUnavailable("Pagina non pronta")
-    return result[0]
+    try:
+        return json.loads(result[0])
+    except (TypeError,ValueError) as exc:
+        raise LookupUnavailable('Geometria della pagina non disponibile') from exc
 
 
 def _snapshot(view):
