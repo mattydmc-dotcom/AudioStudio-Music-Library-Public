@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication,QDialog,QVBoxLayout
 from PySide6.QtCore import QEventLoop,QTimer
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PIL import Image
-from qt_visual_lookup import _javascript,_snapshot,GEOMETRY_SCRIPT,SCROLL_SCRIPT,_wait,RequestFilter
+from qt_visual_lookup import _javascript,_snapshot,GEOMETRY_SCRIPT,SCROLL_SCRIPT,_wait,RequestFilter,BEATPORT_GEOMETRY
 from music_library.visual_metadata import locate_boxes,read_pixels,ocr_engine
 
 class VisualQtTests(unittest.TestCase):
@@ -64,6 +64,54 @@ class VisualQtTests(unittest.TestCase):
                     self.assertEqual(metadata["label"],"Exact Label")
                     self.assertEqual(metadata["year"],2026)
                     self.assertIsNotNone(artwork)
+        finally:
+            dialog.close()
+            app.processEvents()
+
+    def test_rendered_beatport_header(self):
+        app=QApplication.instance() or QApplication([])
+        dialog=QDialog()
+        layout=QVBoxLayout(dialog)
+        view=QWebEngineView(dialog)
+        layout.addWidget(view)
+        dialog.resize(1000,700)
+        dialog.show()
+        img=Image.new("RGB",(240,240),(27,80,150))
+        img.paste((130,20,45),(0,0,85,85))
+        mem=io.BytesIO();img.save(mem,"PNG")
+        data=base64.b64encode(mem.getvalue()).decode("ascii")
+        html="""<html><body style='margin:20px;background:#252525;color:white;font:18px Arial'>
+          <main id='main-content' style='display:flex;gap:14px'>
+          <img width='240' height='240' src='data:image/png;base64,IMAGE'>
+          <div style='line-height:30px'><h1 style='margin:0'>Track</h1>
+          Artist<br>Release Date 2026-12-11<br>Label Exact Label<br>Catalog AB123</div>
+          </main></body></html>""".replace("IMAGE",data)
+        loaded=[];loop=QEventLoop()
+        def done(ok):
+            loaded.append(ok);loop.quit()
+        view.loadFinished.connect(done)
+        view.setHtml(html)
+        QTimer.singleShot(10000,loop.quit)
+        if not loaded:loop.exec()
+        try:
+            self.assertTrue(loaded and loaded[-1])
+            _wait(500)
+            geometry=_javascript(view.page(),BEATPORT_GEOMETRY,dialog)
+            self.assertIsNotNone(geometry)
+            image=_snapshot(view)
+            text,cover=locate_boxes(geometry,image.size)
+            pixel=image.crop(cover).resize((1,1)).getpixel((0,0))
+            self.assertGreater(pixel[2],pixel[0],pixel)
+            engine=ocr_engine(Path(__file__).resolve().parents[1])
+            if engine:
+                try:
+                    metadata,artwork=read_pixels(image,text,cover,{"artist":"Artist","title":"Track"},engine,"beatport")
+                except RuntimeError as err:
+                    print("OCR unavailable:",err)
+                else:
+                    self.assertEqual(metadata["label"],"Exact Label")
+                    self.assertEqual(metadata["year"],2026)
+                    self.assertTrue(metadata["_mix_unverified"])
         finally:
             dialog.close()
             app.processEvents()

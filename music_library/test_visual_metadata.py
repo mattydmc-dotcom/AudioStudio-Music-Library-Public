@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,7 +7,7 @@ from PIL import Image
 from .catalog import Catalog
 from .metadata_overrides import effective
 from .visual_metadata import (allowed_url, search_url, locate_boxes, read_pixels,
-    prepare_proposal, confirm_proposal, public_proposal)
+    prepare_proposal, confirm_proposal, public_proposal, beatport_search_url, beatport_release_url)
 
 
 SINGLE="Artist: Artist\nTitle: Track\nLabel: Exact Label\nReleased: 18.12.2026\nType: Single\nGenre: Trance"
@@ -31,6 +32,58 @@ class VisualMetadataTests(unittest.TestCase):
         for url in ("http://elektrobeats.org","https://elektrobeats.org.evil.test",
                     "https://evil@elektrobeats.org","https://elektrobeats.org:8443"):
             self.assertFalse(allowed_url(url))
+
+
+    def test_beatport_public_navigation_and_scope(self):
+        url=beatport_search_url("Artist","Track")
+        self.assertEqual(url,"https://www.beatport.com/search?q=Artist+Track")
+        self.assertTrue(allowed_url(url,"beatport"))
+        self.assertFalse(allowed_url(url))
+        self.assertTrue(beatport_release_url("https://www.beatport.com/release/track/123"))
+        self.assertFalse(beatport_release_url("https://www.beatport.com/track/track/123"))
+        self.assertFalse(beatport_release_url("https://www.beatport.com.evil.test/release/track/123"))
+        self.assertTrue(allowed_url("https://geo-media.beatport.com/image.png","beatport",True))
+        self.assertFalse(allowed_url("https://geo-media.beatport.com/image.png","beatport"))
+
+    @patch("music_library.visual_metadata.recognize",return_value="Track\nArtist\nRelease Date 2026-12-11\nLabel Exact LABEL\nCatalog T001")
+    def test_beatport_release_pixel_review(self,ocr):
+        data,cover=read_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine","beatport")
+        self.assertEqual(data["label"],"Exact LABEL")
+        self.assertEqual(data["year"],2026)
+        self.assertTrue(data["_mix_unverified"])
+        url="https://www.beatport.com/release/track/123"
+        proposal=prepare_proposal(self.catalog,self.track,data,cover,url,self.local)
+        self.assertEqual(public_proposal(proposal)["url"],url)
+        self.assertFalse(effective(self.catalog,self.track)["label"])
+        self.assertEqual(confirm_proposal(self.catalog,proposal,["label","year"],False,self.root)["updated"],2)
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Exact LABEL")
+
+    @unittest.skipUnless(importlib.util.find_spec("tinytag"),"requires existing project dependencies")
+    def test_confirm_beatport_cover_and_label(self):
+        proposal=prepare_proposal(self.catalog,self.track,{"label":"Exact Label","year":2026},
+            self.image.crop((0,0,180,180)),"https://www.beatport.com/release/track/123",self.local)
+        self.assertTrue(public_proposal(proposal)["cover"])
+        result=confirm_proposal(self.catalog,proposal,["label","year"],True,self.root)
+        self.assertEqual(result,{"updated":2,"cover":True})
+        with self.catalog.connect() as c:
+            row=c.execute("SELECT cover,source_url FROM cover_art_sources WHERE track_id=?",(self.track,)).fetchone()
+        self.assertTrue((self.root/row["cover"]).is_file())
+        self.assertEqual(row["source_url"],proposal["source_url"])
+
+
+    @patch("music_library.visual_metadata.recognize",return_value="Track\nArtist\nData di uscita 2026-12-11\nEtichetta Label™")
+    def test_beatport_italian_and_reject_wrong_mix(self,ocr):
+        for title in ("Track","Track (Extended Mix)"):
+            data,_=read_pixels(self.image,(182,0,400,180),(0,0,180,180),
+                               {**self.local,"title":title},"engine","beatport")
+            self.assertEqual(data["label"],"Label™")
+        for changes in ({"title":"Track (Different Remix)"},{"artist":"Another"},{"label":"Other"}):
+            with self.assertRaises(ValueError):
+                read_pixels(self.image,(182,0,400,180),(0,0,180,180),
+                            {**self.local,**changes},"engine","beatport")
+        ocr.return_value="Track\nArtist\nEtichetta Label™"
+        with self.assertRaises(ValueError):
+            read_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine","beatport")
 
     def test_viewport_geometry_scales_for_high_dpi(self):
         g={"viewport":[400,200],"cover":[0,0,180,180],"text":[182,0,400,180]}

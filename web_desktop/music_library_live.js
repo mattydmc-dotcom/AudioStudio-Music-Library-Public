@@ -987,7 +987,7 @@ function startMusicLibrary() {
             visualRunning=true;
             start.disabled=true;
             const heading=document.createElement("h4");
-            heading.textContent="Consultazione visiva · Elektrobeats";
+            heading.textContent="Consultazione visiva · Elektrobeats / Beatport";
             const status=document.createElement("p"),proposal=document.createElement("div");
             visual.replaceChildren(heading,status,proposal);
             let accepted=0,unmatched=0,stopped=false;

@@ -2,6 +2,7 @@
 import base64
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,12 +26,24 @@ def search_url(artist, title):
     return "https://"+HOST+"/music?"+urlencode({"task":"search","search":(artist+" "+title)[:400]})
 
 
-def allowed_url(value):
+def beatport_search_url(artist, title):
+    if not normalize(artist) or not normalize(title):
+        raise ValueError("Artista e titolo obbligatori")
+    return "https://www.beatport.com/search?"+urlencode({"q":(artist+" "+title)[:400]})
+
+
+def allowed_url(value, source="elektrobeats", image=False):
     try:
         p = urlsplit(value)
-        return p.scheme == "https" and p.hostname in (HOST,"www."+HOST) and p.port in (None,443) and not p.username and not p.password
+        hosts = (HOST,"www."+HOST) if source=="elektrobeats" else (
+            ("beatport.com","www.beatport.com","geo-media.beatport.com") if image else ("beatport.com","www.beatport.com"))
+        return source in ("elektrobeats","beatport") and p.scheme == "https" and p.hostname in hosts and p.port in (None,443) and not p.username and not p.password
     except ValueError:
         return False
+
+
+def beatport_release_url(url):
+    return allowed_url(url,"beatport") and bool(re.fullmatch(r"/release/[a-zA-Z0-9_-]+/[0-9]+/?",urlsplit(url).path))
 
 
 def locate_boxes(geometry, image_size):
@@ -116,7 +129,7 @@ def recognize(file,engine):
         raise RuntimeError("OCR locale non disponibile o non riuscito") from exc
 
 
-def read_pixels(image, text_box, cover_box, local, engine):
+def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"):
     """Read an isolated single-release card, reject ambiguous editions."""
     text_img=ImageOps.grayscale(crop(image,text_box))
     if text_img.resize((1,1)).getpixel((0,0))<100: # dark background
@@ -128,18 +141,25 @@ def read_pixels(image, text_box, cover_box, local, engine):
         text=recognize(file,engine)
     # A release title alone cannot prove a particular album track or remix. Only
     # propose single releases whose displayed title agrees with the actual track.
-    if not any(line.strip()=="Type: Single" for line in text.splitlines()):
+    if source=="elektrobeats" and not any(line.strip()=="Type: Single" for line in text.splitlines()):
         raise ValueError("La scheda non identifica un singolo")
     try:
-        data=parse_text("elektrobeats",text,local["artist"],local["title"])
+        data=parse_text(source,text,local["artist"],local["title"])
     except ValueError:
         # Original/extended versions are often omitted on the single's cover.
         # This is only a candidate, never automatic confirmation of the mix.
         base,version=split_title(local["title"])
-        titles=[line.partition(":")[2].strip() for line in text.splitlines() if line.startswith("Title:")]
+        titles=([line.partition(":")[2].strip() for line in text.splitlines() if line.startswith("Title:")]
+                if source=="elektrobeats" else [line.strip() for line in text.splitlines() if line.strip()][:1])
         if version not in ("original mix","extended mix","extended","original") or len(titles)!=1 or normalize(titles[0])!=base:
             raise
-        data=parse_text("elektrobeats",text,local["artist"],titles[0])
+        data=parse_text(source,text,local["artist"],titles[0])
+        data["_mix_unverified"]=True
+    if source=="beatport":
+        # The release header does not prove which mix is present. Require
+        # both visible fields before even suggesting a personal-use match.
+        if not data.get("label") or not data.get("year"):
+            raise ValueError("Etichetta o data non leggibile")
         data["_mix_unverified"]=True
     if local.get("album") and normalize(local["album"])!=normalize(data["album"]):
         raise ValueError("Release diversa da quella già presente")
@@ -154,7 +174,7 @@ def read_pixels(image, text_box, cover_box, local, engine):
 
 
 def prepare_proposal(catalog,track_id,data,cover,url,local):
-    if not allowed_url(url) or urlsplit(url).path!="/music":
+    if not ((allowed_url(url) and urlsplit(url).path=="/music") or beatport_release_url(url)):
         raise ValueError("Fonte visuale non valida")
     current=effective(catalog,track_id)
     identity={f:local.get(f) for f in ("artist","title","album","duration","year","label")}
