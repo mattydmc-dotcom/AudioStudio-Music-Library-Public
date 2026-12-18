@@ -24,3 +24,9 @@ jobs:
         run: |
           $env:PYTHONPATH = "$(Get-Location);$(Get-Location)\web_desktop"
           python web_desktop/test_visual_qt.py -v
+      - name: Independent browser process offline smoke
+        shell: pwsh
+        run: |
+          python -I scripts/visual_browser_probe.py --self-test "$env:RUNNER_TEMP/navigation-probe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "$env:RUNNER_TEMP/navigation-probe/intestazione.png") -or !(Test-Path "$env:RUNNER_TEMP/navigation-probe/copertina.png")) { throw "Probe did not produce both crops" }
