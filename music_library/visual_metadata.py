@@ -134,6 +134,9 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
     text_img=ImageOps.grayscale(crop(image,text_box))
     if text_img.resize((1,1)).getpixel((0,0))<100: # dark background
         text_img=ImageOps.invert(text_img)
+    if source=="beatport":
+        text_img=ImageOps.autocontrast(text_img)
+        text_img=ImageOps.expand(text_img,border=12,fill=255)
     text_img=text_img.resize((text_img.width*2,text_img.height*2))
     with tempfile.TemporaryDirectory() as temp:
         file=Path(temp)/"card.png"

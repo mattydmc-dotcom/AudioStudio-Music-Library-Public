@@ -2,6 +2,7 @@
 import base64
 import io
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from PySide6.QtWidgets import QApplication,QDialog,QVBoxLayout
 from PySide6.QtCore import QEventLoop,QTimer
@@ -83,8 +84,8 @@ class VisualQtTests(unittest.TestCase):
         html="""<html><body style='margin:20px;background:#252525;color:white;font:18px Arial'>
           <main id='main-content' style='display:flex;gap:14px'>
           <img width='240' height='240' src='data:image/png;base64,IMAGE'>
-          <div style='line-height:30px'><h1 style='margin:0'>Track</h1>
-          Artist<br>Release Date 2026-12-11<br>Label Exact Label<br>Catalog AB123</div>
+          <div style='padding:8px;line-height:30px'><h1 style='margin:0;font: bold 28px/42px Arial'>Track</h1>
+          <div style='font-weight:bold'>Artist</div><div>Release Date 2026-12-11</div><div>Label Exact Label</div><div>Catalog AB123</div></div>
           </main></body></html>""".replace("IMAGE",data)
         loaded=[];loop=QEventLoop()
         def done(ok):
@@ -105,7 +106,13 @@ class VisualQtTests(unittest.TestCase):
             engine=ocr_engine(Path(__file__).resolve().parents[1])
             if engine:
                 try:
-                    metadata,artwork=read_pixels(image,text,cover,{"artist":"Artist","title":"Track"},engine,"beatport")
+                    from music_library.visual_metadata import recognize
+                    def trace(file,ocr):
+                        result=recognize(file,ocr)
+                        print("OCR synthetic Beatport:",repr(result))
+                        return result
+                    with patch("music_library.visual_metadata.recognize",side_effect=trace):
+                        metadata,artwork=read_pixels(image,text,cover,{"artist":"Artist","title":"Track"},engine,"beatport")
                 except RuntimeError as err:
                     print("OCR unavailable:",err)
                 else:
