@@ -1,0 +1,72 @@
+"""Offline Windows smoke: synthetic card rendered by Qt, not a third-party site."""
+import base64
+import io
+import unittest
+from pathlib import Path
+from PySide6.QtWidgets import QApplication,QDialog,QVBoxLayout
+from PySide6.QtCore import QEventLoop,QTimer
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PIL import Image
+from qt_visual_lookup import _javascript,_snapshot,GEOMETRY_SCRIPT,SCROLL_SCRIPT,_wait,RequestFilter
+from music_library.visual_metadata import locate_boxes,read_pixels,ocr_engine
+
+class VisualQtTests(unittest.TestCase):
+    def test_rendered_card_geometry_and_screenshot(self):
+        app=QApplication.instance() or QApplication([])
+        dialog=QDialog()
+        layout=QVBoxLayout(dialog)
+        view=QWebEngineView(dialog)
+        layout.addWidget(view)
+        dialog.resize(1000,700)
+        dialog.show()
+        # Validate the request filter's enum symbols on the packaged Qt version.
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInfo
+        for name in ("ResourceTypeMainFrame","ResourceTypeStylesheet","ResourceTypeScript",
+                     "ResourceTypeImage","ResourceTypeFontResource","ResourceTypeFavicon"):
+            self.assertTrue(hasattr(QWebEngineUrlRequestInfo.ResourceType,name),name)
+        img=Image.new("RGB",(240,240),(27,80,150))
+        img.paste((130,20,45),(0,0,85,85))
+        mem=io.BytesIO();img.save(mem,"PNG")
+        data=base64.b64encode(mem.getvalue()).decode("ascii")
+        html="""<html><body style='margin:20px;background:#d8e6e3;font:18px Arial'>
+          <div id='new-music1' style='width:820px;height:240px;background:white;display:flex'>
+          <img width='240' height='240' src='data:image/png;base64,IMAGE'>
+          <div style='padding:7px;line-height:30px'>Artist: Artist<br>Title: Track<br>
+          Label: Exact Label<br>Catalog: AB123<br>Released: 18.12.2026<br>Type: Single<br>Genre: Trance</div>
+          </div></body></html>""".replace("IMAGE",data)
+        loaded=[];loop=QEventLoop()
+        def done(ok):
+            loaded.append(ok);loop.quit()
+        view.loadFinished.connect(done)
+        view.setHtml(html)
+        QTimer.singleShot(10000,loop.quit)
+        if not loaded:loop.exec()
+        try:
+            self.assertTrue(loaded and loaded[-1])
+            _wait(500)
+            self.assertTrue(_javascript(view.page(),SCROLL_SCRIPT.replace("INDEX","0"),dialog))
+            geometry=_javascript(view.page(),GEOMETRY_SCRIPT.replace("INDEX","0"),dialog)
+            self.assertIsNotNone(geometry)
+            image=_snapshot(view)
+            text,cover=locate_boxes(geometry,image.size)
+            pixel=image.crop(cover).resize((1,1)).getpixel((0,0))
+            self.assertGreater(pixel[2],pixel[0],pixel)
+            # Server runners may lack Windows client OCR language packs.
+            engine=ocr_engine(Path(__file__).resolve().parents[1])
+            if not engine:
+                print("OCR engine unavailable on runner; rendered screenshot verified")
+            else:
+                try:
+                    metadata,artwork=read_pixels(image,text,cover,{"artist":"Artist","title":"Track"},engine)
+                except RuntimeError as err:
+                    print("OCR not available on runner:",err)
+                else:
+                    self.assertEqual(metadata["label"],"Exact Label")
+                    self.assertEqual(metadata["year"],2026)
+                    self.assertIsNotNone(artwork)
+        finally:
+            dialog.close()
+            app.processEvents()
+
+if __name__=="__main__":
+    unittest.main()

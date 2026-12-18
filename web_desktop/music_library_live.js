@@ -678,7 +678,10 @@ function startMusicLibrary() {
             }catch(e){formStatus.textContent=e.message;}
             finally{saving=false;close.disabled=false;}
         },document.createDocumentFragment(),()=>localFields.length>0);
-        dialog.append(h,trackName,note,buttons,apiInfo,provider,token,autoLabelOption,apiControls,status,aiOutput,results,formTitle,fields,sourceLabel,formStatus,confirm,close);
+        const advanced=document.createElement("details"), advancedTitle=document.createElement("summary");
+        advancedTitle.textContent="Fonti e AI avanzate (opzionali)";
+        advanced.append(advancedTitle,apiInfo,provider,token,autoLabelOption,apiControls,status,aiOutput,results);
+        dialog.append(h,trackName,note,buttons,formTitle,fields,sourceLabel,formStatus,confirm,advanced,close);
         dialog.addEventListener("cancel",e=>{if(saving)e.preventDefault();});
         dialog.addEventListener("close",()=>{if(aiRunning)api.library_ai_cancel().catch(()=>{});token.value="";dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();
@@ -925,12 +928,12 @@ function startMusicLibrary() {
         explanation.textContent=(ids?ids.length+" brani selezionati. ":"Tutta la libreria. ")+"Controlla solo i dati mancanti, senza modificare i file audio."; 
         const summary=document.createElement("p");summary.setAttribute("role","status");summary.setAttribute("aria-live","polite");summary.style.whiteSpace="pre-line";
         const progress=document.createElement("progress");progress.style.width="100%";progress.setAttribute("aria-label","Avanzamento analisi");
-        const detail=document.createElement("p"),review=document.createElement("div");
+        const detail=document.createElement("p"),review=document.createElement("div"),visual=document.createElement("div");
         const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
         const start=document.createElement("button"),pause=document.createElement("button"),close=document.createElement("button");
         close.textContent="Chiudi";close.onclick=()=>dialog.close();
         controls.append(start,pause,close);
-        let busy=false,polling=false,state=null,timer,reviewKey="";
+        let busy=false,polling=false,state=null,timer,reviewKey="",visualStarted=false,visualRunning=false,cancelReview=null;
         const fields={artist:"Artista",title:"Titolo",album:"Release",label:"Etichetta",genre:"Genere",year:"Anno",cover:"Copertina",bpm:"BPM",key:"Tonalità"};
         const names={cover:"Copertine locali",audio:"BPM e tonalità locali",musicbrainz:"MusicBrainz",itunes:"iTunes",coverart:"Cover Art Archive",web:"Ricerca web",ai:"AI locale e ricerca web"};
         function render(){
@@ -949,7 +952,7 @@ function startMusicLibrary() {
             detail.style.whiteSpace="pre-line";
             explanation.textContent=(state.scope==="selection"?"Selezione · ":"Libreria · ")+state.total+" brani. Controlla solo i dati mancanti, senza modificare i file audio.";
             start.textContent=state.active?"Analisi avviata":state.started?(Object.keys(state.deferred_sources||{}).length?"Riprova fonti e dati mancanti":"Riprova dati mancanti"):"Avvia analisi";
-            start.disabled=busy||state.active||!state.targets;
+            start.disabled=busy||state.active||visualRunning||!state.targets;
             pause.textContent=state.paused?"Riprendi":"Metti in pausa";
             pause.disabled=busy||!state.active;
             const key=JSON.stringify([state.review||[],state.ai_review||[]]);
@@ -963,16 +966,88 @@ function startMusicLibrary() {
                     }
                 }
                 if(state.review?.length){
-                    const heading=document.createElement("h4");heading.textContent="Da verificare (primi "+state.review.length+")";review.append(heading);
+                    const heading=document.createElement("h4");heading.textContent="Esito analisi locale (primi "+state.review.length+")";review.append(heading);
                     for(const item of state.review){
                         const p=document.createElement("p");
                         p.append(document.createTextNode(item.artist+" — "+item.title+" · "+item.missing.map(f=>fields[f]||f).join(", ")+" "));
                         if(item.missing.some(f=>["album","label","genre","year","cover"].includes(f))&&item.artist&&item.title){
-                            const b=document.createElement("button");b.textContent="Verifica dati web";b.onclick=()=>{dialog.close();webLookup(item.id);};p.append(b);
+                            const b=document.createElement("button");b.textContent="Verifica manuale";b.onclick=()=>{if(!visualRunning){dialog.close();webLookup(item.id);}};p.append(b);
                         }
                         review.append(p);
                     }
                 }
+            }
+            if(state.started&&!state.active&&!busy&&!visualStarted&&dialog.open){
+                visualStarted=true;
+                const candidates=(state.review||[]).filter(item=>item.artist&&item.title&&item.missing.some(f=>["album","label","genre","year","cover"].includes(f))).slice(0,5);
+                if(candidates.length)visualBatch(candidates);
+            }
+        }
+        async function visualBatch(candidates){
+            visualRunning=true;
+            start.disabled=true;
+            const heading=document.createElement("h4");
+            heading.textContent="Consultazione visiva · Elektrobeats";
+            const status=document.createElement("p"),proposal=document.createElement("div");
+            visual.replaceChildren(heading,status,proposal);
+            let accepted=0,unmatched=0,stopped=false;
+            try{
+                for(let i=0;i<candidates.length&&dialog.open;i++){
+                    const item=candidates[i];
+                    status.textContent=(i+1)+"/"+candidates.length+" · "+item.artist+" — "+item.title;
+                    proposal.replaceChildren();
+                    let found;
+                    try{found=await api.library_visual_find(item.id);}
+                    catch(error){status.textContent="Consultazione interrotta: "+error.message;stopped=true;break;}
+                    if(!dialog.open)break;
+                    if(found.status==="unavailable"){
+                        status.textContent=found.message+". I dati rimangono da verificare.";stopped=true;break;
+                    }
+                    if(found.status!=="review"){if(found.status==="no_match")unmatched++;continue;}
+                    const note=document.createElement("p");
+                    note.textContent=found.mix_unverified?"Versione del mix non indicata nella scheda: verifica prima di confermare.":"Verifica i dati letti dalla pagina prima di confermare.";
+                    proposal.append(note);
+                    const source=document.createElement("p");source.textContent=found.url;source.style.cssText="font-size:12px;overflow-wrap:anywhere";proposal.append(source);
+                    const inputs=[];
+                    for(const change of found.changes){
+                        const line=document.createElement("label"),check=document.createElement("input");
+                        check.type="checkbox";check.checked=true;
+                        line.style.display="block";line.append(check,document.createTextNode(" "+(fields[change.field]||change.field)+": "+change.value));
+                        proposal.append(line);inputs.push([check,change.field]);
+                    }
+                    let coverCheck=null;
+                    if(found.cover?.startsWith("data:image/jpeg;base64,")){
+                        const image=document.createElement("img");image.src=found.cover;image.alt="Copertina proposta";
+                        image.style.cssText="display:block;width:130px;height:130px;object-fit:contain;margin:8px 0";
+                        coverCheck=document.createElement("input");coverCheck.type="checkbox";coverCheck.checked=true;
+                        const label=document.createElement("label");label.append(coverCheck,document.createTextNode(" Copertina"));
+                        proposal.append(image,label);
+                    }
+                    const buttons=document.createElement("div");buttons.className="actions";
+                    const save=document.createElement("button"),skip=document.createElement("button");
+                    save.textContent="Conferma";skip.textContent="Salta";buttons.append(save,skip);proposal.append(buttons);
+                    const choice=await new Promise(resolve=>{
+                        cancelReview=()=>resolve(null);
+                        skip.onclick=()=>resolve(null);
+                        save.onclick=()=>resolve({fields:inputs.filter(([check])=>check.checked).map(([,field])=>field),cover:!!coverCheck?.checked});
+                    });
+                    cancelReview=null;
+                    if(!dialog.open)break;
+                    if(choice&&(choice.fields.length||choice.cover)){
+                        try{
+                            const result=await api.library_visual_confirm(found.id,choice.fields,choice.cover);
+                            if(result.updated||result.cover)accepted++;
+                        }catch(error){status.textContent="Conferma non riuscita: "+error.message;stopped=true;break;}
+                    }
+                }
+                proposal.replaceChildren();
+                if(dialog.open){
+                    if(!stopped)status.textContent="Consultazione terminata · "+accepted+" brani aggiornati · "+unmatched+" senza corrispondenza. Massimo 5 brani per passaggio.";
+                    if(accepted){await refreshFilterOptions();await refresh();}
+                }
+            }finally{
+                visualRunning=false;
+                if(dialog.open&&state)start.disabled=state.active||!state.targets;
             }
         }
         async function update(){
@@ -989,12 +1064,12 @@ function startMusicLibrary() {
             catch(e){error=e.message;}
             finally{busy=false;if(dialog.open){render();if(error){detail.textContent=error;if(!state)start.disabled=false;}else await update();}}
         }
-        start.onclick=()=>action(()=>api.library_scan_start(false,10,ids));
+        start.onclick=()=>{visualStarted=false;visual.replaceChildren();action(()=>api.library_scan_start(false,10,ids));};
         pause.onclick=()=>action(async()=>{await api.library_enrichment_configure(!state.paused,null,false,null,null);return api.library_scan_status();});
         start.textContent="Avvia analisi";start.disabled=pause.disabled=true;progress.hidden=true;
         summary.textContent="Controllo della libreria…";
-        dialog.append(title,explanation,summary,progress,detail,controls,review);
-        dialog.addEventListener("close",()=>{clearInterval(timer);dialog.remove();},{once:true});
+        dialog.append(title,explanation,summary,progress,detail,controls,visual,review);
+        dialog.addEventListener("close",()=>{clearInterval(timer);if(cancelReview)cancelReview();dialog.remove();},{once:true});
         document.body.append(dialog);dialog.showModal();
         action(()=>api.library_scan_start(false,10,ids));
         timer=setInterval(update,2000);
@@ -1089,7 +1164,7 @@ function startMusicLibrary() {
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;max-width:90vw";
         dialog.dataset.libraryDialog="discogs";
-        const title=document.createElement("h3");title.textContent="Impostazioni Discogs";
+        const title=document.createElement("h3");title.textContent="Impostazioni";
         const token=document.createElement("input");token.type="password";token.placeholder="Personal Access Token";token.autocomplete="off";token.setAttribute("aria-label","Token Discogs");
         const remember=document.createElement("input");remember.type="checkbox";
         const label=document.createElement("label");label.append(remember,document.createTextNode(" Ricorda su questo PC"));
@@ -1189,7 +1264,15 @@ function startMusicLibrary() {
         importToggle.onclick=()=>changeImportAI(!enrichmentState?.import_ai?.enabled);
         importMore.onclick=()=>changeImportAI(true);
         importAIControls.append(importToggle,importMore);
-        dialog.append(title,token,document.createElement("br"),label,status,controls,hint,webButton,autoWeb,autoTitle,autoExplanation,autoStatus,autoSummary,networkStatus,itunesStatus,coverStatus,autoControls,verifyStatus,importAIHelp,importAIStatus,importAIControls,importAIReview,close);
+        const instructions=document.createElement("p");instructions.textContent="Per completare i dati dei brani usa Analizza dalla Home. Le fonti precedenti sono opzionali.";
+        function group(name,...nodes){
+            const details=document.createElement("details"),summary=document.createElement("summary");
+            summary.textContent=name;details.append(summary,...nodes);details.style.margin="12px 0";return details;
+        }
+        dialog.append(title,instructions,autoStatus,autoSummary,
+            group("Completamento in background",autoExplanation,networkStatus,itunesStatus,coverStatus,autoControls,verifyStatus),
+            group("Discogs (opzionale)",token,document.createElement("br"),label,status,controls,hint),
+            group("Ricerca web e AI avanzate",webButton,autoWeb,importAIHelp,importAIStatus,importAIControls,importAIReview),close);
         dialog.style.maxHeight="85vh";dialog.style.overflow="auto";
         if(enrichmentState)renderEnrichment(enrichmentState);
         dialog.addEventListener("close",()=>{token.value="";dialog.remove();},{once:true});
@@ -1235,7 +1318,7 @@ function startMusicLibrary() {
         const actions=[
             ["filters","Filtri avanzati",openHeaderFilters],
             ["storage","Cartelle monitorate",()=>monitorButton.click()],
-            ["settings","Impostazioni Discogs",discogsSettings]
+            ["settings","Impostazioni",discogsSettings]
         ];
         actions.forEach(([key,label,fn],i)=>{
             const button=document.createElement("button");button.type="button";button.dataset.libraryTool=key;
@@ -1655,7 +1738,6 @@ function startMusicLibrary() {
     }
     pollMonitor();
     setInterval(pollMonitor,5000);
-    el("nav").append(enrichmentButton);
     pollEnrichment();
     setInterval(pollEnrichment,5000);
     refresh();

@@ -1,0 +1,26 @@
+name: Music Library visual sprint offline checks
+on:
+  push:
+    branches: [sprint/visual-metadata-home]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  visual:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install existing project dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify catalogue and API contract
+        run: python -m unittest music_library.test_visual_metadata music_library.test_visual_probe music_library.test_library_scan test_public_entry.PublicEntryTests -v
+      - name: Render offline card and check screenshot geometry
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$(Get-Location);$(Get-Location)\web_desktop"
+          python web_desktop/test_visual_qt.py -v

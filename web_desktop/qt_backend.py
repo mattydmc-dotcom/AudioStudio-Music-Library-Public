@@ -61,6 +61,52 @@ class DesktopBridge:
         if hasattr(self, "_auto_enrichment"):
             self._auto_enrichment.close()
 
+    def library_visual_find(self, track_id):
+        """One user-initiated read-only consultation; the source has no local bridge."""
+        from music_library.visual_metadata import ocr_engine, prepare_proposal, public_proposal
+        from music_library.metadata_overrides import effective, web_missing
+        from qt_visual_lookup import consult, LookupUnavailable
+        from uuid import uuid4
+        if getattr(self,"_visual_busy",False):
+            return {"status":"unavailable","message":"Consultazione già in corso"}
+        self._visual_busy=True
+        try:
+            catalog=self._library_api().model.catalog
+            local=effective(catalog,track_id)
+            missing=web_missing(catalog,track_id)
+            if not missing["missing"] and not missing["missing_cover"]:
+                return {"status":"complete"}
+            engine=ocr_engine(ROOT)
+            if not engine:
+                return {"status":"unavailable","message":"OCR locale non disponibile"}
+            try:
+                match=consult(self._window,local,engine)
+            except LookupUnavailable as exc:
+                return {"status":"unavailable","message":str(exc)}
+            if match is None:
+                return {"status":"no_match"}
+            data,cover,url=match
+            proposal=prepare_proposal(catalog,track_id,data,cover,url,local)
+            if not proposal["changes"] and not proposal["artwork"]:
+                return {"status":"complete"}
+            review_id=uuid4().hex
+            # At most one proposal is retained, no images persisted until confirmation.
+            self._visual_pending=(review_id,proposal)
+            return {"status":"review","id":review_id,**public_proposal(proposal)}
+        finally:
+            self._visual_busy=False
+
+    def library_visual_confirm(self, review_id, fields, cover):
+        from app_paths import DATA
+        from music_library.visual_metadata import confirm_proposal
+        pending=getattr(self,"_visual_pending",None)
+        if not pending or pending[0]!=review_id:
+            raise ValueError("Proposta scaduta: ripetere l'analisi")
+        result=confirm_proposal(self._library_api().model.catalog,pending[1],fields,cover,
+                                DATA/"music_library"/"covers")
+        self._visual_pending=None
+        return result
+
     def library_web_search(self, track_id, source="web"):
         from urllib.parse import urlencode
         from PySide6.QtCore import QUrl

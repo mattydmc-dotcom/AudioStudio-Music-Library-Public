@@ -1,0 +1,218 @@
+"""Visual catalogue lookup: coordinates and pixels only; no webpage text extraction."""
+import base64
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+from PIL import Image, ImageOps
+from .metadata_overrides import WEB_FIELDS, effective, is_missing, web_missing, apply
+from .metadata_matching import normalize, split_title
+from .visual_probe import crop, parse_text
+
+MAX_BATCH = 5
+MAX_CARDS = 5
+HOST = "elektrobeats.org"
+
+
+def search_url(artist, title):
+    if not normalize(artist) or not normalize(title):
+        raise ValueError("Artista e titolo obbligatori")
+    # Search for the precise title, including the mix when known.
+    return "https://"+HOST+"/music?"+urlencode({"task":"search","search":(artist+" "+title)[:400]})
+
+
+def allowed_url(value):
+    try:
+        p = urlsplit(value)
+        return p.scheme == "https" and p.hostname in (HOST,"www."+HOST) and p.port in (None,443) and not p.username and not p.password
+    except ValueError:
+        return False
+
+
+def locate_boxes(geometry, image_size):
+    """Convert viewport CSS coordinates to actual screenshot pixels (including DPI)."""
+    width,height = image_size
+    vw,vh = geometry["viewport"]
+    if vw<=0 or vh<=0:
+        raise ValueError("Viewport non valido")
+    sx,sy = width/vw,height/vh
+    left,top,right,bottom = geometry["cover"]
+    textleft,texttop,textright,textbottom = geometry["text"]
+    def box(coords):
+        return tuple(round(v*(sx if i%2==0 else sy)) for i,v in enumerate(coords))
+    cover=box((left,top,right,bottom))
+    text=box((textleft,texttop,textright,textbottom))
+    if abs((cover[2]-cover[0])-(cover[3]-cover[1]))>2:
+        raise ValueError("Copertina non quadrata")
+    if text[0]<cover[2] or text[1]<cover[1] or text[3]>cover[3] or text[2]-text[0]<120:
+        raise ValueError("Scheda non isolata")
+    return text,cover
+
+
+def ocr_engine(root):
+    root=Path(root)
+    for name in ("tesseract.exe","tesseract"):
+        path=root/"Engine"/"OCR"/name
+        if path.is_file():
+            return str(path)
+    installed=shutil.which("tesseract")
+    if installed:
+        return installed
+    if sys.platform=="win32":
+        shell=Path(os.environ.get("SystemRoot",r"C:\Windows"))/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+        if shell.is_file():
+            return ("windows-ocr",str(shell))
+    return None
+
+# Windows.Media.Ocr is part of Windows, not a downloaded model. Respect the
+# system's existing language packs and PowerShell policy; no policy bypass.
+WIN_OCR = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+$null=[Windows.Storage.Streams.IRandomAccessStreamWithContentType,Windows.Storage.Streams,ContentType=WindowsRuntime]
+$null=[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$null=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$null=[Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]
+$null=[Windows.Media.Ocr.OcrResult,Windows.Media.Ocr,ContentType=WindowsRuntime]
+$asTask=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and
+  $_.GetParameters().Length -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+function Await($operation,$type) {
+  $task=$asTask.MakeGenericMethod($type).Invoke($null,@($operation))
+  $task.GetAwaiter().GetResult()
+}
+$file=Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:AUDIOSTUDIO_OCR_IMAGE)) ([Windows.Storage.StorageFile])
+$stream=Await ($file.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+$decoder=Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap=Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) { throw 'OCR language not available' }
+$result=Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+foreach($line in $result.Lines){[Console]::WriteLine($line.Text)}
+$stream.Dispose()
+$bitmap.Dispose()
+"""
+
+def recognize(file,engine):
+    if isinstance(engine,tuple) and engine[0]=="windows-ocr":
+        env={**os.environ,"AUDIOSTUDIO_OCR_IMAGE":str(file.resolve())}
+        command=[engine[1],"-NoLogo","-NoProfile","-NonInteractive","-Command",WIN_OCR]
+    else:
+        env=None
+        command=[engine,str(file),"stdout","--psm","6"]
+    try:
+        return subprocess.run(command,env=env,capture_output=True,encoding="utf-8",
+                              check=True,timeout=12,
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).stdout
+    except (OSError,subprocess.SubprocessError,UnicodeError) as exc:
+        raise RuntimeError("OCR locale non disponibile o non riuscito") from exc
+
+
+def read_pixels(image, text_box, cover_box, local, engine):
+    """Read an isolated single-release card, reject ambiguous editions."""
+    text_img=ImageOps.grayscale(crop(image,text_box))
+    if text_img.resize((1,1)).getpixel((0,0))<100: # dark background
+        text_img=ImageOps.invert(text_img)
+    text_img=text_img.resize((text_img.width*2,text_img.height*2))
+    with tempfile.TemporaryDirectory() as temp:
+        file=Path(temp)/"card.png"
+        text_img.save(file)
+        text=recognize(file,engine)
+    # A release title alone cannot prove a particular album track or remix. Only
+    # propose single releases whose displayed title agrees with the actual track.
+    if not any(line.strip()=="Type: Single" for line in text.splitlines()):
+        raise ValueError("La scheda non identifica un singolo")
+    try:
+        data=parse_text("elektrobeats",text,local["artist"],local["title"])
+    except ValueError:
+        # Original/extended versions are often omitted on the single's cover.
+        # This is only a candidate, never automatic confirmation of the mix.
+        base,version=split_title(local["title"])
+        titles=[line.partition(":")[2].strip() for line in text.splitlines() if line.startswith("Title:")]
+        if version not in ("original mix","extended mix","extended","original") or len(titles)!=1 or normalize(titles[0])!=base:
+            raise
+        data=parse_text("elektrobeats",text,local["artist"],titles[0])
+        data["_mix_unverified"]=True
+    if local.get("album") and normalize(local["album"])!=normalize(data["album"]):
+        raise ValueError("Release diversa da quella già presente")
+    for name in ("label","year"):
+        if not is_missing(local.get(name)) and data.get(name) and (
+            normalize(local[name])!=normalize(data[name])):
+            raise ValueError("Dati della release discordanti")
+    cover=crop(image,cover_box,square=True).convert("RGB")
+    if all(lo==hi for lo,hi in cover.getextrema()):
+        cover=None
+    return data,cover
+
+
+def prepare_proposal(catalog,track_id,data,cover,url,local):
+    if not allowed_url(url) or urlsplit(url).path!="/music":
+        raise ValueError("Fonte visuale non valida")
+    current=effective(catalog,track_id)
+    identity={f:local.get(f) for f in ("artist","title","album","duration","year","label")}
+    if any(current.get(f)!=v for f,v in identity.items()):
+        raise ValueError("Il brano è cambiato durante la ricerca")
+    missing=web_missing(catalog,track_id)
+    changes=[{"field":f,"current":current.get(f),"proposed":data[f]} for f in WEB_FIELDS
+             if f in missing["missing"] and f in data and not is_missing(data[f])]
+    artwork=None
+    if missing["missing_cover"] and cover is not None:
+        buffer=io.BytesIO()
+        cover.thumbnail((512,512))
+        cover.save(buffer,"JPEG",quality=90)
+        artwork=buffer.getvalue()
+    return {"provider":"web","external_id":"visual","source_url":url,"track_id":track_id,
+            "identity":identity,"changes":changes,"artwork":artwork,"mix_unverified":bool(data.get("_mix_unverified"))}
+
+
+def public_proposal(proposal):
+    return {"track_id":proposal["track_id"],"url":proposal["source_url"],
+            "mix_unverified":proposal["mix_unverified"],"changes":[{"field":x["field"],"value":x["proposed"]} for x in proposal["changes"]],
+            "cover":("data:image/jpeg;base64,"+base64.b64encode(proposal["artwork"]).decode("ascii")) if proposal["artwork"] else None}
+
+
+def confirm_proposal(catalog,proposal,fields,save_cover,cache_dir):
+    """Preserve existing data. The proposal is held server-side, never built from UI input."""
+    if not isinstance(fields,list) or not all(isinstance(f,str) for f in fields) or type(save_cover) is not bool:
+        raise ValueError("Conferma non valida")
+    if not set(fields)<={v["field"] for v in proposal["changes"]} or save_cover and not proposal["artwork"]:
+        raise ValueError("Campo non disponibile")
+    track_id=proposal["track_id"]
+    local=effective(catalog,track_id)
+    if any(local.get(f)!=v for f,v in proposal["identity"].items()):
+        raise ValueError("I dati sono cambiati: ripetere l'analisi")
+    result={"updated":0,"cover":False}
+    if fields:
+        result.update(apply(catalog,proposal,fields))
+    if save_cover:
+        from .covers import cache_image
+        target=cache_image(proposal["artwork"],cache_dir)
+        if not target:
+            raise ValueError("Immagine non valida")
+        # Never replace a cover filled by the background worker while reviewing.
+        with catalog.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            from .query import BASE
+            expected={**proposal["identity"],**{v["field"]:v["proposed"] for v in proposal["changes"] if v["field"] in fields and v["field"] in proposal["identity"]}}
+            row=c.execute("SELECT t.artist,t.title,t.album,t.duration,t.year,t.label"+BASE+" WHERE t.id=?",(track_id,)).fetchone()
+            if row and all(row[f]==v for f,v in expected.items()):
+                written=c.execute("""INSERT INTO imported_details(track_id,cover) VALUES(?,?)
+                    ON CONFLICT(track_id) DO UPDATE SET cover=excluded.cover
+                    WHERE imported_details.cover IS NULL OR imported_details.cover=''""",(track_id,target.name))
+                result["cover"]=bool(written.rowcount)
+                if result["cover"]:
+                    c.execute("""CREATE TABLE IF NOT EXISTS cover_art_sources(
+                        track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                        provider TEXT NOT NULL, external_id TEXT NOT NULL, source_url TEXT NOT NULL, cover TEXT NOT NULL)""")
+                    c.execute("""INSERT INTO cover_art_sources(track_id,provider,external_id,source_url,cover) VALUES(?,?,?,?,?)
+                        ON CONFLICT(track_id) DO UPDATE SET provider=excluded.provider,external_id=excluded.external_id,source_url=excluded.source_url,cover=excluded.cover""",
+                        (track_id,"visual","screenshot",proposal["source_url"],target.name))
+    return result
