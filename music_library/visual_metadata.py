@@ -42,8 +42,24 @@ def allowed_url(value, source="elektrobeats", image=False):
         return False
 
 
+BEATPORT_LOCALE = r"(?:/(?:en|it|es|fr|de|ja|nl|pt))?"
+
+
 def beatport_release_url(url):
-    return allowed_url(url,"beatport") and bool(re.fullmatch(r"/release/[a-zA-Z0-9_-]+/[0-9]+/?",urlsplit(url).path))
+    return allowed_url(url,"beatport") and bool(re.fullmatch(BEATPORT_LOCALE+r"/release/[a-zA-Z0-9_-]+/[0-9]+/?",urlsplit(url).path))
+
+
+def beatport_search_page(url):
+    return allowed_url(url,"beatport") and bool(re.fullmatch(BEATPORT_LOCALE+r"/search/?",urlsplit(url).path))
+
+
+def screenshot_header_boxes(image_size):
+    """User captures from the top-left cover corner to its bottom-right row,
+    including the whole text panel to the right, with no margins."""
+    width,height=image_size
+    if height<120 or width<height+180 or width*height>16_000_000:
+        raise ValueError("Ritaglia la sola intestazione: copertina quadrata a sinistra e testo a destra")
+    return (height,0,width,height),(0,0,height,height)
 
 
 def locate_boxes(geometry, image_size):

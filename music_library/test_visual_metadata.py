@@ -7,7 +7,7 @@ from PIL import Image
 from .catalog import Catalog
 from .metadata_overrides import effective
 from .visual_metadata import (allowed_url, search_url, locate_boxes, read_pixels,
-    prepare_proposal, confirm_proposal, public_proposal, beatport_search_url, beatport_release_url)
+    prepare_proposal, confirm_proposal, public_proposal, beatport_search_url, beatport_release_url, beatport_search_page, screenshot_header_boxes)
 
 
 SINGLE="Artist: Artist\nTitle: Track\nLabel: Exact Label\nReleased: 18.12.2026\nType: Single\nGenre: Trance"
@@ -45,13 +45,27 @@ class VisualMetadataTests(unittest.TestCase):
         self.assertTrue(allowed_url("https://geo-media.beatport.com/image.png","beatport",True))
         self.assertFalse(allowed_url("https://geo-media.beatport.com/image.png","beatport"))
 
+    def test_localized_beatport_public_navigation(self):
+        for prefix in ("","/it","/fr","/es"):
+            self.assertTrue(beatport_search_page("https://www.beatport.com"+prefix+"/search?q=Track"))
+            self.assertTrue(beatport_release_url("https://www.beatport.com"+prefix+"/release/track/123"))
+        for bad in ("/it/cart","/it/track/track/123","/foo/release/track/123","/it/release/track/123/extra"):
+            self.assertFalse(beatport_release_url("https://www.beatport.com"+bad))
+        self.assertFalse(beatport_search_page("https://www.beatport.com/it/cart"))
+
+    def test_user_cropped_screenshot_header(self):
+        self.assertEqual(screenshot_header_boxes((600,200)),((200,0,600,200),(0,0,200,200)))
+        for size in ((200,200),(300,90),(12000,2000)):
+            with self.assertRaises(ValueError):
+                screenshot_header_boxes(size)
+
     @patch("music_library.visual_metadata.recognize",return_value="Track\nArtist\nRelease Date 2026-12-11\nLabel Exact LABEL\nCatalog T001")
     def test_beatport_release_pixel_review(self,ocr):
         data,cover=read_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine","beatport")
         self.assertEqual(data["label"],"Exact LABEL")
         self.assertEqual(data["year"],2026)
         self.assertTrue(data["_mix_unverified"])
-        url="https://www.beatport.com/release/track/123"
+        url="https://www.beatport.com/it/release/track/123"
         proposal=prepare_proposal(self.catalog,self.track,data,cover,url,self.local)
         self.assertEqual(public_proposal(proposal)["url"],url)
         self.assertFalse(effective(self.catalog,self.track)["label"])

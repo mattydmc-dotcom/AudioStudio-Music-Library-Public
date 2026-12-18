@@ -3,13 +3,13 @@ import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import QBuffer, QIODevice, QEventLoop, QTimer, QUrl
-from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel
+from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QLineEdit, QPushButton, QDialogButtonBox
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
-    QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo, QWebEngineSettings)
+    QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo, QWebEngineSettings, QWebEngineLoadingInfo)
 from PIL import Image
 from music_library.visual_metadata import (allowed_url, search_url, locate_boxes,
-    read_pixels, MAX_CARDS, beatport_search_url, beatport_release_url)
+    read_pixels, MAX_CARDS, beatport_search_url, beatport_release_url, beatport_search_page, screenshot_header_boxes)
 
 
 class LookupUnavailable(RuntimeError):
@@ -44,7 +44,7 @@ class LookupPage(QWebEnginePage):
         if not is_main_frame:
             return False
         if self.source=="beatport":
-            return allowed_url(url.toString(),"beatport") and (url.path()=="/search" or beatport_release_url(url.toString()))
+            return beatport_search_page(url.toString()) or beatport_release_url(url.toString())
         return allowed_url(url.toString()) and url.path()=="/music"
 
     def createWindow(self,kind):
@@ -84,12 +84,13 @@ GEOMETRY_SCRIPT = """
 
 # Only navigate a visible release link, then delimit the visual header using
 # its heading and square cover. No metadata or image URLs are read.
-BEATPORT_LINK = """
+BEATPORT_LINK = r"""
 (index => {
  const main=document.querySelector('#main-content') || document.querySelector('main');
  if(!main)return false;
  const seen=new Set(), links=[];
- for(const a of main.querySelectorAll('a[href^="/release/"],a[href^="https://www.beatport.com/release/"]')){
+ for(const a of main.querySelectorAll('a[href]')){
+   if(a.origin!==location.origin||!/^\/(?:en\/|it\/|es\/|fr\/|de\/|ja\/|nl\/|pt\/)?release\/[a-zA-Z0-9_-]+\/[0-9]+\/?$/.test(a.pathname))continue;
    const r=a.getBoundingClientRect();
    if(r.width<10||r.height<10||getComputedStyle(a).visibility!=='visible'||seen.has(a.pathname))continue;
    seen.add(a.pathname);links.push(a);
@@ -189,6 +190,13 @@ def consult(parent,local,engine,source="elektrobeats"):
     page.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture,True)
     page.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled,False)
     view.setZoomFactor(1)
+    failure=[]
+    def loading_changed(info):
+        if info.status()==QWebEngineLoadingInfo.LoadStatus.LoadStartedStatus:
+            failure.clear()
+        elif info.status()==QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus:
+            failure[:] = [f"{info.errorDomain().name} {info.errorCode()}: {info.errorString()[:160]}"]
+    page.loadingChanged.connect(loading_changed)
     dialog.show()
     try:
         def load(destination):
@@ -208,7 +216,7 @@ def consult(parent,local,engine,source="elektrobeats"):
             if not dialog.isVisible():
                 raise LookupUnavailable("Consultazione interrotta")
             if not loaded or not loaded[-1]:
-                raise SourceUnavailable(f"{name} non raggiungibile")
+                raise SourceUnavailable(f"{name}: "+(failure[-1] if failure else ("caricamento non riuscito" if loaded else "tempo di caricamento superato")))
             _wait(700)
         load(url)
         for index in range(MAX_CARDS if source=="elektrobeats" else 3):
@@ -228,8 +236,15 @@ def consult(parent,local,engine,source="elektrobeats"):
                     _wait(100)
                 else:
                     raise SourceUnavailable("Scheda Beatport non raggiungibile")
-                _wait(1200)
-                geometry=_javascript(page,BEATPORT_GEOMETRY,dialog)
+                # Wait until the actual release header is rendered. A changed URL
+                # alone does not establish a successful page load.
+                geometry=None
+                for _ in range(10):
+                    if failure:
+                        raise SourceUnavailable("Beatport: "+failure[-1])
+                    geometry=_javascript(page,BEATPORT_GEOMETRY,dialog)
+                    if geometry:break
+                    _wait(300)
             else:
                 if not _javascript(page,SCROLL_SCRIPT.replace("INDEX",str(index)),dialog):
                     break
@@ -263,3 +278,65 @@ def consult(parent,local,engine,source="elektrobeats"):
         # Explicitly destroy the page before its off-the-record profile.
         page.deleteLater()
         dialog.deleteLater()
+
+
+def consult_clipboard(parent,local,engine):
+    """Offline fallback: user supplies the release URL and manually captured header.
+    No connection to the site, no screen capture outside the explicit user action."""
+    dialog=QDialog(parent)
+    dialog.setWindowTitle("AudioStudio — Screenshot Beatport")
+    dialog.resize(640,300)
+    layout=QVBoxLayout(dialog)
+    label=QLabel("1. Incolla il link della release Beatport.\n"
+                 "2. In Chrome premi Win+Maiusc+S e ritaglia solo l’intestazione: "
+                 "parti dall’angolo superiore sinistro della copertina; termina alla destra "
+                 "del testo, all’altezza del bordo inferiore della copertina.\n"
+                 "3. Torna qui e premi Leggi screenshot.")
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    address=QLineEdit(dialog)
+    address.setPlaceholderText("https://www.beatport.com/it/release/…")
+    layout.addWidget(address)
+    feedback=QLabel("")
+    feedback.setWordWrap(True)
+    layout.addWidget(feedback)
+    buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel,dialog)
+    read=buttons.addButton("Leggi screenshot",QDialogButtonBox.ButtonRole.ActionRole)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    result=[]
+    def capture():
+        url=address.text().strip()
+        if not beatport_release_url(url):
+            feedback.setText("Inserisci il link completo della release Beatport.")
+            return
+        qimage=QApplication.clipboard().image()
+        if qimage.isNull():
+            feedback.setText("Nessuna immagine negli appunti. Usa Win+Maiusc+S per ritagliarla.")
+            return
+        try:
+            text_box,cover_box=screenshot_header_boxes((qimage.width(),qimage.height()))
+            buffer=QBuffer()
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            if not qimage.save(buffer,"PNG"):
+                raise ValueError("Screenshot non leggibile")
+            image=Image.open(io.BytesIO(bytes(buffer.data()))).convert("RGB")
+            read.setEnabled(False)
+            feedback.setText("Lettura locale in corso…")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(read_pixels,image,text_box,cover_box,local,engine,"beatport")
+                while not future.done():
+                    _wait(100)
+                if not dialog.isVisible():
+                    return
+                data,cover=future.result()
+            result.append((data,cover,url.split("?",1)[0].split("#",1)[0]))
+            dialog.accept()
+        except (ValueError,RuntimeError,OSError) as exc:
+            feedback.setText(str(exc)+" — verifica il ritaglio o la corrispondenza del brano.")
+        finally:
+            read.setEnabled(True)
+    read.clicked.connect(capture)
+    dialog.exec()
+    dialog.deleteLater()
+    return result[0] if result else None

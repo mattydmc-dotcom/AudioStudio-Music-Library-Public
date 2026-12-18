@@ -12,6 +12,26 @@ from qt_visual_lookup import _javascript,_snapshot,GEOMETRY_SCRIPT,SCROLL_SCRIPT
 from music_library.visual_metadata import locate_boxes,read_pixels,ocr_engine
 
 class VisualQtTests(unittest.TestCase):
+    def test_localized_navigation_and_diagnostics_api(self):
+        app=QApplication.instance() or QApplication([])
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWebEngineCore import QWebEnginePage,QWebEngineProfile,QWebEngineLoadingInfo
+        from qt_visual_lookup import LookupPage
+        profile=QWebEngineProfile()
+        page=LookupPage(profile,None,"beatport")
+        kind=QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+        try:
+            self.assertTrue(page.acceptNavigationRequest(QUrl("https://www.beatport.com/it/search?q=Track"),kind,True))
+            self.assertTrue(page.acceptNavigationRequest(QUrl("https://www.beatport.com/it/release/track/123"),kind,True))
+            self.assertFalse(page.acceptNavigationRequest(QUrl("https://www.beatport.com/it/track/track/123"),kind,True))
+            self.assertFalse(page.acceptNavigationRequest(QUrl("https://www.beatport.com/it/release/track/123"),kind,False))
+            self.assertTrue(hasattr(page,"loadingChanged"))
+            self.assertTrue(hasattr(QWebEngineLoadingInfo.LoadStatus,"LoadFailedStatus"))
+            self.assertTrue(hasattr(QWebEngineLoadingInfo,"errorString"))
+        finally:
+            page.deleteLater()
+            app.processEvents()
+
     def test_rendered_card_geometry_and_screenshot(self):
         app=QApplication.instance() or QApplication([])
         dialog=QDialog()

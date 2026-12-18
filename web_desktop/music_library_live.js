@@ -996,14 +996,34 @@ function startMusicLibrary() {
                     const item=candidates[i];
                     status.textContent=(i+1)+"/"+candidates.length+" · "+item.artist+" — "+item.title;
                     proposal.replaceChildren();
-                    let found;
+                    let found, offlineFallback=false;
                     try{found=await api.library_visual_find(item.id);}
                     catch(error){status.textContent="Consultazione interrotta: "+error.message;stopped=true;break;}
                     if(!dialog.open)break;
+                    if(found.manual_screenshot){
+                        const failed=found.status==="unavailable";
+                        status.textContent=found.message||"Nessuna corrispondenza visiva certa.";
+                        const read=document.createElement("button"),skip=document.createElement("button");
+                        read.textContent="Leggi screenshot Beatport";skip.textContent=failed?"Interrompi":"Salta";
+                        proposal.append(read,skip);
+                        const choice=await new Promise(resolve=>{
+                            cancelReview=()=>resolve(false);
+                            read.onclick=()=>resolve(true);skip.onclick=()=>resolve(false);
+                        });
+                        cancelReview=null;proposal.replaceChildren();
+                        if(!dialog.open)break;
+                        if(choice){
+                            offlineFallback=failed;
+                            try{found=await api.library_visual_find(item.id,true);}
+                            catch(error){status.textContent="Screenshot non letto: "+error.message;stopped=true;break;}
+                            if(!dialog.open)break;
+                            if(failed&&found.status==="cancelled"){stopped=true;break;}
+                        }else if(failed){stopped=true;break;}
+                    }
                     if(found.status==="unavailable"){
                         status.textContent=found.message+". I dati rimangono da verificare.";stopped=true;break;
                     }
-                    if(found.status!=="review"){if(found.status==="no_match")unmatched++;continue;}
+                    if(found.status!=="review"){if(found.status==="no_match"||found.status==="cancelled")unmatched++;if(offlineFallback)break;continue;}
                     const note=document.createElement("p");
                     note.textContent=found.mix_unverified?"Versione del mix non indicata nella scheda: verifica prima di confermare.":"Verifica i dati letti dalla pagina prima di confermare.";
                     proposal.append(note);
@@ -1039,6 +1059,7 @@ function startMusicLibrary() {
                             if(result.updated||result.cover)accepted++;
                         }catch(error){status.textContent="Conferma non riuscita: "+error.message;stopped=true;break;}
                     }
+                    if(offlineFallback)break;
                 }
                 proposal.replaceChildren();
                 if(dialog.open){
