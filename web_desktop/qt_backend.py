@@ -42,8 +42,8 @@ class DesktopBridge:
     def library_enrichment_status(self):
         return self._enrichment().snapshot()
 
-    def library_scan_start(self, use_ai=False, ai_limit=10):
-        return self._enrichment().scan_start(use_ai,ai_limit)
+    def library_scan_start(self, use_ai=False, ai_limit=10, track_ids=None):
+        return self._enrichment().scan_start(use_ai,ai_limit,track_ids)
 
     def library_scan_status(self):
         return self._enrichment().scan_status()
@@ -453,4 +453,5 @@ class DesktopBridge:
             return {"ok": False, "error": str(exc)}
     def pick_folder(self):
         return QFileDialog.getExistingDirectory(self._window, "Seleziona cartella") or None
+
 

@@ -169,6 +169,9 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
                 await new Promise(resolve=>setTimeout(resolve,30));
             }
             if(document.querySelector("header > .window-controls"))throw Error("duplicate window controls");
+            const analyze=document.querySelector('header > [data-library-tool="analyze"]');
+            if(!analyze || analyze.textContent!=="Analizza" || !analyze.onclick)throw Error("missing Home Analyze command");
+
             const result = await api.library_tracks("", {}, "artist", false, 10, 0);
             if (!Array.isArray(result.items) || !Number.isInteger(result.total)) throw Error('catalog response');
             const imported = await api.library_import_folder(FIXTURE_AUDIO);

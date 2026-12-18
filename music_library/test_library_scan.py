@@ -57,6 +57,35 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(effective(self.catalog,partial)["label"],"Found Records")
         self.assertEqual(self.auto.scan_start()["targets"],0)
 
+    def test_selected_scan_prioritizes_selected_tracks_and_deduplicates(self):
+        outside=self.track("Outside","cover")
+        chosen=self.track("Chosen","cover")
+        complete=self.track("Complete")
+        state=self.auto.scan_start(track_ids=[chosen,chosen,complete])
+        self.assertEqual((state["scope"],state["total"],state["targets"],state["skipped"]),
+                         ("selection",2,1,1))
+        with patch.object(self.auto,"_cover",return_value=False) as cover:
+            self.auto.run_once()
+            self.assertEqual(cover.call_args.args[0]["id"],chosen)
+            self.assertFalse(self.auto.scan_status()["active"])
+            self.auto.run_once()
+            self.assertEqual(cover.call_args.args[0]["id"],outside)
+        self.assertEqual(self.auto.scan_start()["scope"],"library")
+
+    def test_empty_or_invalid_selection_does_not_scan_entire_library(self):
+        self.track("Partial","cover")
+        for bad in ([], "", [None], [""]):
+            with self.assertRaises(ValueError):
+                self.auto.scan_start(track_ids=bad)
+        self.assertFalse(self.auto.scan_status()["started"])
+
+    def test_selected_offline_tracks_are_counted_but_not_queued(self):
+        offline=self.track("Offline","cover",True)
+        self.track("Other","cover")
+        state=self.auto.scan_start(track_ids=[offline])
+        self.assertEqual((state["total"],state["targets"],state["unavailable"]),(1,0,1))
+        self.assertFalse(state["active"])
+
     def test_pause_resume_then_retry_only_unresolved(self):
         tid=self.track("Partial","cover")
         self.auto.scan_start()

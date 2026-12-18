@@ -257,9 +257,8 @@ function startMusicLibrary() {
                         command("Cerca su Beatport",()=>api.library_web_search(track.id,"beatport"));
                         command("Cerca su Traxsource",()=>api.library_web_search(track.id,"traxsource"));
                         command("Ripristina metadati online",()=>discogsReset(track.id));
-                        command("Analizza brano",async()=>{await api.library_analysis_start([track.id]);monitorAnalysis();});
-                        command("Analizza selezione ("+selection.size+")",async()=>{await api.library_analysis_start([...selection]);monitorAnalysis();},selection.size<2);
-                        command("Annulla analisi",async()=>{await api.library_analysis_cancel();monitorAnalysis();});
+                        command("Analizza brano",()=>libraryScanDialog([track.id]));
+                        command("Analizza selezione ("+selection.size+")",()=>libraryScanDialog([...selection]),selection.size<2);
                         for(const [field,label,value] of [["bpm","BPM",detail.bpm],["camelot","Camelot",detail.musical_key]]){
                             command("Correggi "+label,async()=>{
                                 const input=window.prompt(label+" (vuoto per ripristinare)",value??"");
@@ -917,30 +916,27 @@ function startMusicLibrary() {
         await refresh();
         alert("Recupero Discogs: "+processed+"/"+ids.length+" brani esaminati, "+updated+" aggiornati ("+fields+" campi), "+skipped+" saltati, "+noMatch+" senza risultati, "+errors+" errori."+(processed<ids.length?" Recupero interrotto.":""));
     }
-    function libraryScanDialog(){
+    function libraryScanDialog(requestedIds=null){
+        const ids=Array.isArray(requestedIds)?requestedIds:(selection.size?[...selection]:null);
         const dialog=document.createElement("dialog");
         dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;width:min(640px,88vw);max-height:85vh;overflow:auto";
-        const title=document.createElement("h3");title.textContent="Analizza libreria";
+        const title=document.createElement("h3");title.textContent=ids?"Analizza selezione":"Analizza libreria";
         const explanation=document.createElement("p");
-        explanation.textContent="Controlla tutti i brani senza selezione. Salta quelli completi; recupera solo i dati mancanti con i motori locali e le fonti online già abilitate. Non modifica i file audio.";
+        explanation.textContent=(ids?ids.length+" brani selezionati. ":"Tutta la libreria. ")+"Controlla solo i dati mancanti, senza modificare i file audio."; 
         const summary=document.createElement("p");summary.setAttribute("role","status");summary.setAttribute("aria-live","polite");summary.style.whiteSpace="pre-line";
         const progress=document.createElement("progress");progress.style.width="100%";progress.setAttribute("aria-label","Avanzamento analisi");
         const detail=document.createElement("p"),review=document.createElement("div");
         const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
-        const start=document.createElement("button"),pause=document.createElement("button"),sources=document.createElement("button"),web=document.createElement("button"),close=document.createElement("button");
-        sources.textContent="Configura fonti";sources.onclick=()=>{dialog.close();discogsSettings();};
-        web.textContent="Ricerca web / prova AI";web.onclick=()=>{dialog.close();webQueueSettings();};
+        const start=document.createElement("button"),pause=document.createElement("button"),close=document.createElement("button");
         close.textContent="Chiudi";close.onclick=()=>dialog.close();
-        controls.append(start,pause,sources,web,close);
-        const useAI=document.createElement("input");useAI.type="checkbox";
-        const aiOption=document.createElement("label");aiOption.style.display="block";
-        aiOption.append(useAI,document.createTextNode(" Usa anche l’AI locale e la ricerca web per i dati mancanti (massimo 10 richieste per analisi; salva solo dati verificati)"));
+        controls.append(start,pause,close);
         let busy=false,polling=false,state=null,timer,reviewKey="";
         const fields={artist:"Artista",title:"Titolo",album:"Release",label:"Etichetta",genre:"Genere",year:"Anno",cover:"Copertina",bpm:"BPM",key:"Tonalità"};
         const names={cover:"Copertine locali",audio:"BPM e tonalità locali",musicbrainz:"MusicBrainz",itunes:"iTunes",coverart:"Cover Art Archive",web:"Ricerca web",ai:"AI locale e ricerca web"};
         function render(){
             if(!state)return;
-            summary.textContent="Brani in libreria: "+state.total+"\nGià completi, ignorati: "+state.skipped+"\nDa analizzare: "+state.targets+"\nNon disponibili: "+state.unavailable
+            title.textContent=state.scope==="selection"?"Analizza selezione":"Analizza libreria";
+            summary.textContent="Brani considerati: "+state.total+"\nGià completi, ignorati: "+state.skipped+"\nDa analizzare: "+state.targets+"\nNon disponibili: "+state.unavailable
                 +(state.started?"\nCompletati: "+state.completed+" · Da verificare: "+state.unresolved+" · Rimanenti: "+state.pending+
                 (state.changed?"\nFile rimossi o cambiati: "+state.changed:"")+(state.errors?" · Brani con errori: "+state.errors:""):"");
             progress.hidden=!state.started;
@@ -949,13 +945,13 @@ function startMusicLibrary() {
                 +"\nFonti abilitate: "+state.stages.map(x=>names[x]).join(", ")+"."
                 +Object.entries(state.deferred_sources||{}).map(([source,reason])=>"\n"+(names[source]||source)+" sospesa: "+reason).join("")
                 +(Object.keys(state.deferred_sources||{}).length?"\nLe altre fonti proseguono. I dati non recuperati restano da verificare; puoi riprovare al termine.":"")
-                +(state.ai_limit?"\nBrani esaminati con AI: "+state.ai_processed+"/"+state.ai_limit:"\nL’AI a crediti è facoltativa.");
+                +(state.ai_limit?"\nBrani esaminati con AI: "+state.ai_processed+"/"+state.ai_limit:"");
             detail.style.whiteSpace="pre-line";
+            explanation.textContent=(state.scope==="selection"?"Selezione · ":"Libreria · ")+state.total+" brani. Controlla solo i dati mancanti, senza modificare i file audio.";
             start.textContent=state.active?"Analisi avviata":state.started?(Object.keys(state.deferred_sources||{}).length?"Riprova fonti e dati mancanti":"Riprova dati mancanti"):"Avvia analisi";
-            start.disabled=busy||state.active||(!state.started&&!state.targets);
+            start.disabled=busy||state.active||!state.targets;
             pause.textContent=state.paused?"Riprendi":"Metti in pausa";
             pause.disabled=busy||!state.active;
-            useAI.disabled=busy||state.active;
             const key=JSON.stringify([state.review||[],state.ai_review||[]]);
             if(key!==reviewKey){
                 reviewKey=key;review.replaceChildren();
@@ -991,19 +987,23 @@ function startMusicLibrary() {
             let error="";
             try{state=await fn();}
             catch(e){error=e.message;}
-            finally{busy=false;if(dialog.open){render();if(error)detail.textContent=error;else await update();}}
+            finally{busy=false;if(dialog.open){render();if(error){detail.textContent=error;if(!state)start.disabled=false;}else await update();}}
         }
-        start.onclick=()=>action(()=>api.library_scan_start(useAI.checked,10));
+        start.onclick=()=>action(()=>api.library_scan_start(false,10,ids));
         pause.onclick=()=>action(async()=>{await api.library_enrichment_configure(!state.paused,null,false,null,null);return api.library_scan_status();});
         start.textContent="Avvia analisi";start.disabled=pause.disabled=true;progress.hidden=true;
         summary.textContent="Controllo della libreria…";
-        dialog.append(title,explanation,aiOption,summary,progress,detail,controls,review);
+        dialog.append(title,explanation,summary,progress,detail,controls,review);
         dialog.addEventListener("close",()=>{clearInterval(timer);dialog.remove();},{once:true});
-        document.body.append(dialog);dialog.showModal();update();
+        document.body.append(dialog);dialog.showModal();
+        action(()=>api.library_scan_start(false,10,ids));
         timer=setInterval(update,2000);
     }
     const scanButton=document.createElement("button");
-    scanButton.textContent="Analizza libreria";scanButton.title="Controlla solo i dati mancanti nella libreria";scanButton.onclick=libraryScanDialog;
+    scanButton.textContent="Analizza";scanButton.type="button";scanButton.dataset.libraryTool="analyze";
+    scanButton.title="Analizza i brani selezionati oppure tutta la libreria";scanButton.onclick=()=>libraryScanDialog();
+    scanButton.style.cssText="flex:0 0 auto;white-space:nowrap;color:#d4aa70;border-color:#d4aa70";
+    el("search").insertAdjacentElement("afterend",scanButton);
     let enrichmentState=null,enrichmentRevision=null,pollingEnrichment=false;
     const enrichmentButton=document.createElement("button");
     enrichmentButton.textContent="Completamento automatico";
@@ -1655,7 +1655,7 @@ function startMusicLibrary() {
     }
     pollMonitor();
     setInterval(pollMonitor,5000);
-    el("nav").append(scanButton,enrichmentButton);
+    el("nav").append(enrichmentButton);
     pollEnrichment();
     setInterval(pollEnrichment,5000);
     refresh();
@@ -1663,4 +1663,5 @@ function startMusicLibrary() {
 prepareMusicLibrary();
 if (window.pywebview?.api) startMusicLibrary();
 else window.addEventListener("pywebviewready", startMusicLibrary, {once:true});
+
 

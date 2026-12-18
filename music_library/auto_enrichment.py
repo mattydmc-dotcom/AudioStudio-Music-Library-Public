@@ -1,5 +1,6 @@
 """Persistent background completion of missing local and independently enabled online metadata."""
 import time
+import json
 from collections import OrderedDict
 from uuid import UUID
 from urllib.error import HTTPError
@@ -204,17 +205,25 @@ class AutoEnrichment:
                 (stage!="itunes" or settings["itunes"]) and
                 (stage!="coverart" or settings["coverart"])]
 
-    def _scan_totals(self, c):
+    def _scan_totals(self, c, track_ids=None):
+        scope = ' WHERE t.id IN (SELECT value FROM json_each(?))' if track_ids is not None else ''
+        params = (json.dumps(track_ids),) if track_ids is not None else ()
         row=c.execute("SELECT COUNT(*) AS total, COALESCE(SUM("+MISSING+"),0) AS incomplete,"
                       " COALESCE(SUM("+MISSING+" AND l.digest IS NULL),0) AS unavailable"
-                      +BASE+PREFERRED).fetchone()
+                      +BASE+PREFERRED+scope, params).fetchone()
         return {"total":row["total"], "skipped":row["total"]-row["incomplete"],
                 "targets":row["incomplete"]-row["unavailable"], "unavailable":row["unavailable"]}
 
-    def scan_start(self, use_ai=False, ai_limit=AI_BATCH_LIMIT):
+    def scan_start(self, use_ai=False, ai_limit=AI_BATCH_LIMIT, track_ids=None):
         """Retry only missing fields, through the existing single completion worker."""
         if type(use_ai) is not bool or type(ai_limit) is not int or not 1<=ai_limit<=AI_BATCH_LIMIT:
             raise ValueError("Limite analisi AI non valido")
+        if track_ids is not None:
+            if not isinstance(track_ids, list) or not track_ids or any(not isinstance(i, str) or not i for i in track_ids):
+                raise ValueError("Selezione dei brani non valida")
+            track_ids = list(dict.fromkeys(track_ids))
+        scope = " AND t.id IN (SELECT value FROM json_each(?))" if track_ids is not None else ""
+        params = (json.dumps(track_ids),) if track_ids is not None else ()
         with self._scan_lock:
             if self._scan is not None and self._scan.get("active"):
                 existing=self._scan_status_locked()
@@ -240,10 +249,10 @@ class AutoEnrichment:
             stages=[stage for stage in self._scan_stages(self.settings()) if stage!="ai"]
             with self.catalog.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
-                totals=self._scan_totals(c)
+                totals=self._scan_totals(c,track_ids)
                 c.execute("DELETE FROM enrichment_scan_targets")
                 c.execute("INSERT INTO enrichment_scan_targets SELECT t.id,l.digest"+
-                          BASE+PREFERRED+" WHERE l.digest IS NOT NULL AND "+MISSING)
+                          BASE+PREFERRED+" WHERE l.digest IS NOT NULL AND "+MISSING+scope,params)
                 for stage in stages:
                     # Only retry this stage if its field(s) are currently missing.
                     c.execute("DELETE FROM enrichment_attempts WHERE stage=? AND EXISTS ("
@@ -258,7 +267,7 @@ class AutoEnrichment:
                 self._track_error=""
                 self._mb_cache.clear()
                 self._manual_running=True
-            self._scan={**totals,"active":True}
+            self._scan={**totals,"active":True,"scope":"selection" if track_ids is not None else "library"}
             self._wake.set()
             return self._scan_status_locked()
 
@@ -330,6 +339,8 @@ class AutoEnrichment:
         settings = self.settings()
         with self._lock:
             suspended=stage in self._suspended
+            if stage=="web" and self._manual_running:
+                return False
             if stage=="ai_import":
                 return (self._import_ai_enabled and self._import_ai_left>0 and self._import_ai_queue
                         and not self._import_ai_deferred and not self._manual_running
@@ -341,12 +352,14 @@ class AutoEnrichment:
 
     def _pick(self, stage):
         seen=self.web_session.background_seen() if stage=="web" else []
+        with self._lock:
+            manual=self._manual_running
         sql = ("SELECT t.id,t.title,l.path,l.digest"+BASE+
                " JOIN locations l ON l.id=(SELECT id FROM locations WHERE track_id=t.id AND available=1 ORDER BY id LIMIT 1)"
                " WHERE l.digest IS NOT NULL AND "+STAGES[stage]+
                (" AND EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage='cover')" if stage=="coverart" else "")+
                " AND NOT EXISTS (SELECT 1 FROM enrichment_attempts e WHERE e.track_id=t.id AND e.digest=l.digest AND e.stage=?)"+
-               (" AND EXISTS (SELECT 1 FROM enrichment_scan_targets q WHERE q.track_id=t.id AND q.digest=l.digest)" if stage=="ai" else "")+
+               (" AND EXISTS (SELECT 1 FROM enrichment_scan_targets q WHERE q.track_id=t.id AND q.digest=l.digest)" if manual or stage=="ai" else "")+
                (" AND t.id NOT IN ("+",".join("?" for _ in seen)+")" if seen else "")+
                " ORDER BY l.id LIMIT 1")
         with self.catalog.connect() as c:
