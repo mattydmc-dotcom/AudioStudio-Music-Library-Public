@@ -22,7 +22,7 @@ from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QVBoxLayout
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings, QWebEngineLoadingInfo
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from qt_visual_lookup import RequestFilter, LookupPage, BEATPORT_LINK, BEATPORT_GEOMETRY, _snapshot
+from qt_visual_lookup import LookupPage, BEATPORT_LINK, BEATPORT_GEOMETRY, _snapshot
 from music_library.visual_metadata import (beatport_search_url, beatport_search_page,
      beatport_release_url, locate_boxes, read_pixels, ocr_engine)
 
@@ -61,19 +61,22 @@ class Probe(QWidget):
         layout.addWidget(self.status)
         layout.addWidget(self.view,1)
         if not offline:
-            # Keep the original read-only restrictions. No shared cookies,
-            # changed user agent, disabled sandbox or certificate exceptions.
+            # Use normal browser rendering in an isolated, off-the-record
+            # profile. The previous application-level static-resource filter
+            # also blocked fetch/XHR required by the visible search page.
+            # Do not inspect network replies or call site endpoints directly.
+            # Keep the top-level navigation restriction, default Chromium
+            # security, no shared cookies, and cancel downloads.
             self.profile = QWebEngineProfile(app)
             self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
-            self.interceptor = RequestFilter(self.profile,"beatport")
-            self.profile.setUrlRequestInterceptor(self.interceptor)
             self.profile.downloadRequested.connect(lambda d:d.cancel())
             self.page = LookupPage(self.profile,self.view,"beatport")
             self.view.setPage(self.page)
             settings = self.page.settings()
             settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows,False)
             settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture,True)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled,False)
+            # Normal web-app storage remains enabled only in this ephemeral
+            # profile; no persisted login or browser settings are reused.
         else:
             self.page = self.view.page()
         self.page.loadingChanged.connect(self.loading_changed)
@@ -86,6 +89,8 @@ class Probe(QWidget):
         self.poll.setInterval(400)
         self.poll.timeout.connect(self.check)
         self.log("Processo indipendente pronto; nessuna modifica al catalogo")
+        if not offline:
+            self.log("Rendering standard; profilo temporaneo, navigazione limitata, download disabilitati")
 
     def log(self,message):
         line=f"{monotonic()-self.started:.1f}s | {self.phase} | {message}"
