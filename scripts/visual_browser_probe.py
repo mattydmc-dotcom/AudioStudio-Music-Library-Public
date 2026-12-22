@@ -23,7 +23,7 @@ from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QVBoxLayout
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings, QWebEngineLoadingInfo
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from qt_visual_lookup import LookupPage, BEATPORT_LINK, BEATPORT_GEOMETRY, _snapshot
+from qt_visual_lookup import LookupPage, beatport_link_script, BEATPORT_GEOMETRY, _snapshot
 from music_library.visual_metadata import (beatport_search_url, beatport_search_page,
      beatport_release_url, locate_boxes, read_automatic_beatport_pixels, ocr_engine)
 
@@ -52,6 +52,8 @@ class Probe(QWidget):
         self.started = monotonic()
         self.pending = False
         self.pool = None
+        self.visited=[]
+        self.failures=[]
         self.setWindowTitle("AudioStudio — Consultazione visuale Beatport" if integrated else "AudioStudio — Prova navigazione indipendente")
         self.resize(1320,820)
         self.status = QLabel("Avvio del browser indipendente…")
@@ -86,7 +88,7 @@ class Probe(QWidget):
         self.page.renderProcessTerminated.connect(self.renderer_stopped)
         self.deadline = QTimer(self)
         self.deadline.setSingleShot(True)
-        self.deadline.timeout.connect(lambda:self.finish(False,"Tempo superato nella fase: "+self.phase))
+        self.deadline.timeout.connect(self.timed_out)
         self.poll = QTimer(self)
         self.poll.setInterval(400)
         self.poll.timeout.connect(self.check)
@@ -100,13 +102,20 @@ class Probe(QWidget):
         with (self.output/"diagnostica.txt").open("a",encoding="utf-8") as file:
             file.write(line+"\n")
 
+    def timed_out(self):
+        if self.phase=="search" and self.failures:
+            self.finish(False," || ".join(self.failures),"no_match")
+        else:
+            self.finish(False,"Tempo superato nella fase: "+self.phase)
+
     def start(self):
         self.deadline.start(25000)
         if self.offline:
             self.view.setHtml(fixture())
         else:
             title=re.sub(r"\s*[\[(](?:extended|original)(?: mix)?[\])]\s*$","",self.local["title"],flags=re.I)
-            self.view.load(QUrl(beatport_search_url(self.local["artist"],title)))
+            self.search_url=beatport_search_url(self.local["artist"],title)
+            self.view.load(QUrl(self.search_url))
         self.log("Richiesta di caricamento avviata")
 
     def loading_changed(self, info):
@@ -140,7 +149,7 @@ class Probe(QWidget):
     def check(self):
         if self.done or self.pending:return
         if self.phase=="search":
-            script=BEATPORT_LINK.replace("INDEX","0")
+            script=beatport_link_script(0,self.visited)
         elif self.phase in ("release","fixture"):
             script=BEATPORT_GEOMETRY
         else:return
@@ -166,6 +175,12 @@ class Probe(QWidget):
         if not self.offline and not beatport_release_url(self.view.url().toString()):
             self.finish(False,"Pagina release non verificata")
             return
+        if not self.offline:
+            release_id=self.view.url().path().rstrip("/").rsplit("/",1)[-1]
+            if release_id in self.visited:
+                self.finish(False,"Risultato già verificato","no_match")
+                return
+            self.visited.append(release_id)
         try:
             image=_snapshot(self.view)
             text,cover=locate_boxes(result,image.size)
@@ -197,7 +212,23 @@ class Probe(QWidget):
         try:
             data,artwork=self.future.result()
         except ValueError as err:
-            self.finish(False,"Screenshot acquisito, ma riconoscimento non confermato: "+str(err),"no_match");return
+            reason=str(err)
+            transcript=" | ".join(x.replace("\n"," / ").strip() for x in self.ocr_diagnostics)
+            message="Scheda "+str(len(self.visited))+": "+reason+(" — OCR: "+transcript[:650] if transcript else "")
+            self.failures.append(message)
+            # Other distinct visible releases are only useful if identity or
+            # album mismatch. Never retry a site/load error or OCR engine error.
+            if self.integrated and len(self.visited)<3 and reason in (
+                "La release non corrisponde esattamente all'identità richiesta.",
+                "Release diversa da quella già presente"):
+                self.pool.shutdown(wait=False,cancel_futures=True)
+                self.pool=None
+                self.phase="search"
+                self.status.setText("Scheda non corrispondente; ricerca di un'altra release…")
+                self.deadline.start(12000)
+                self.view.load(QUrl(self.search_url))
+                return
+            self.finish(False," || ".join(self.failures),"no_match");return
         except RuntimeError as err:
             self.finish(False,"OCR non disponibile: "+str(err));return
         (self.output/"risultato.json").write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8")

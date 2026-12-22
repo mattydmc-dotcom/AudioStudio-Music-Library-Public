@@ -88,12 +88,13 @@ GEOMETRY_SCRIPT = """
 # Only navigate a visible release link, then delimit the visual header using
 # its heading and square cover. No metadata or image URLs are read.
 BEATPORT_LINK = r"""
-(index => {
+((index,excluded) => {
  const main=document.querySelector('#main-content') || document.querySelector('main');
  if(!main)return false;
  const seen=new Set(), links=[];
  for(const a of main.querySelectorAll('a[href]')){
    if(a.origin!==location.origin||!/^\/(?:en\/|it\/|es\/|fr\/|de\/|ja\/|nl\/|pt\/)?release\/[a-zA-Z0-9_-]+\/[0-9]+\/?$/.test(a.pathname))continue;
+   if(excluded.includes(a.pathname.split('/').filter(Boolean).pop()))continue;
    const r=a.getBoundingClientRect();
    if(r.width<10||r.height<10||getComputedStyle(a).visibility!=='visible'||seen.has(a.pathname))continue;
    seen.add(a.pathname);links.push(a);
@@ -107,8 +108,14 @@ BEATPORT_LINK = r"""
  if(!a.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)))return false;
  setTimeout(()=>location.assign(a.href),100);
  return true;
-})(INDEX)
+})(INDEX,EXCLUDED)
 """
+
+
+def beatport_link_script(index=0, excluded=()):
+    return BEATPORT_LINK.replace("INDEX",str(index)).replace("EXCLUDED",json.dumps(list(excluded)))
+
+
 BEATPORT_GEOMETRY = """
 (() => {
  const main=document.querySelector('#main-content') || document.querySelector('main');
@@ -229,7 +236,7 @@ def consult(parent,local,engine,source="elektrobeats"):
                 if index:
                     load(url)
                 # The public search page is rendered; no private catalogue API.
-                if not _javascript(page,BEATPORT_LINK.replace("INDEX",str(index)),dialog):
+                if not _javascript(page,beatport_link_script(index),dialog):
                     break
                 for _ in range(50):
                     if not dialog.isVisible():
@@ -287,6 +294,10 @@ class LookupCancelled(LookupUnavailable):
     pass
 
 
+class LookupNoMatch(LookupUnavailable):
+    pass
+
+
 def _probe_command(request):
     if getattr(sys,"frozen",False):
         return sys.executable,["--visual-child",str(request)]
@@ -300,7 +311,7 @@ def _probe_result(output, exit_code):
     if kind=="cancelled":
         raise LookupCancelled("Consultazione interrotta")
     if kind=="no_match":
-        return None
+        raise LookupNoMatch(str(status.get("message","Nessuna corrispondenza visiva certa.")))
     if kind!="review" or exit_code!=0:
         raise SourceUnavailable("Beatport: "+str(status.get("message","consultazione non riuscita")))
     url=status.get("url","")
@@ -335,7 +346,7 @@ def consult_beatport_process(parent,local,engine_root):
         process.finished.connect(loop.quit)
         process.errorOccurred.connect(loop.quit)
         process.start(program,args)
-        timeout.start(95000)
+        timeout.start(150000)
         if process.state()!=QProcess.ProcessState.NotRunning:
             loop.exec()
         timeout.stop()

@@ -39,7 +39,7 @@ class VisualQtTests(unittest.TestCase):
 
     def test_independent_process_transport_and_terminal_states(self):
         import json,sys,tempfile
-        from qt_visual_lookup import consult_beatport_process,_probe_result,_probe_command,LookupCancelled,SourceUnavailable
+        from qt_visual_lookup import consult_beatport_process,_probe_result,_probe_command,LookupCancelled,SourceUnavailable,LookupNoMatch,beatport_link_script
         app=QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -67,7 +67,9 @@ class VisualQtTests(unittest.TestCase):
                 with self.assertRaises(exception):
                     _probe_result(root,1)
             (root/"status.json").write_text(json.dumps({"status":"no_match"}),encoding="utf-8")
-            self.assertIsNone(_probe_result(root,1))
+            with self.assertRaises(LookupNoMatch):
+                _probe_result(root,1)
+            self.assertIn('["123"]',beatport_link_script(0,["123"]))
             (root/"status.json").write_text(json.dumps({"status":"review","url":"https://example.test/invalid"}),encoding="utf-8")
             with self.assertRaises(SourceUnavailable):
                 _probe_result(root,0)

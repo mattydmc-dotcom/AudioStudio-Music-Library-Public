@@ -65,7 +65,7 @@ class DesktopBridge:
         """One user-initiated read-only consultation; the source has no local bridge."""
         from music_library.visual_metadata import ocr_engine, prepare_proposal, public_proposal
         from music_library.metadata_overrides import effective, web_missing
-        from qt_visual_lookup import consult_beatport_process, consult_clipboard, LookupUnavailable, SourceUnavailable, LookupCancelled
+        from qt_visual_lookup import consult_beatport_process, consult_clipboard, LookupUnavailable, SourceUnavailable, LookupCancelled, LookupNoMatch
         from uuid import uuid4
         if getattr(self,"_visual_busy",False):
             return {"status":"unavailable","message":"Consultazione già in corso"}
@@ -91,6 +91,8 @@ class DesktopBridge:
                     match=consult_beatport_process(self._window,local,ROOT)
             except LookupCancelled:
                 return {"status":"cancelled"}
+            except LookupNoMatch as exc:
+                return {"status":"no_match","manual_screenshot":True,"message":str(exc)}
             except SourceUnavailable as exc:
                 return {"status":"unavailable","message":str(exc),"manual_screenshot":True}
             except LookupUnavailable as exc:
