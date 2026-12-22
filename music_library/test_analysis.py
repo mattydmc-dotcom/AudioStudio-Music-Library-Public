@@ -40,3 +40,35 @@ class AnalysisTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze_track(self.catalog,self.track,"ffmpeg","ffprobe")
         inspect.assert_not_called()
+
+    @patch("music_analysis.inspect_audio")
+    def test_old_cache_remains_visible_until_explicit_reanalysis(self, inspect):
+        from music_analysis import ANALYSIS_VERSION
+        from .view_model import LibraryViewModel
+        from .corrections import correct
+        model = LibraryViewModel(self.catalog)
+        model.select(self.track)
+        with self.catalog.connect() as c:
+            c.execute("INSERT INTO analysis_cache VALUES(?,?,?)",(self.digest,ANALYSIS_VERSION-1,'{"bpm":70,"camelot":"5A"}'))
+        self.assertEqual(model.details()['bpm'],70)
+        inspect.return_value={"bpm":140,"camelot":"7B"}
+        analyze_track(self.catalog,self.track,"ffmpeg","ffprobe")
+        self.assertEqual(model.details()['bpm'],140)
+        self.assertEqual(model.details()['musical_key'],'7B')
+        correct(self.catalog,self.track,bpm=139,camelot='8A')
+        self.assertEqual(model.details()['bpm'],139)
+        self.assertEqual(model.details()['musical_key'],'8A')
+        with self.catalog.connect() as c:
+            c.execute("INSERT INTO imported_details(track_id,bpm,musical_key) VALUES(?,?,?)",(self.track,138,'9A'))
+        correct(self.catalog,self.track,bpm=None,camelot=None)
+        self.assertEqual(model.details()['bpm'],138)
+        self.assertEqual(model.details()['musical_key'],'9A')
+
+    def test_unknown_key_is_missing_not_complete(self):
+        from music_analysis import ANALYSIS_VERSION
+        from .view_model import LibraryViewModel
+        model = LibraryViewModel(self.catalog)
+        model.select(self.track)
+        with self.catalog.connect() as c:
+            c.execute("INSERT INTO analysis_cache VALUES(?,?,?)",(self.digest,ANALYSIS_VERSION,'{"bpm":70,"camelot":"—"}'))
+        self.assertIsNone(model.details()['musical_key'])

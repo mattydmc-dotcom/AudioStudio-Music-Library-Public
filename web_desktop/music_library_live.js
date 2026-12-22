@@ -258,6 +258,11 @@ function startMusicLibrary() {
                         command("Cerca su Traxsource",()=>api.library_web_search(track.id,"traxsource"));
                         command("Ripristina metadati online",()=>discogsReset(track.id));
                         command("Analizza brano",()=>libraryScanDialog([track.id]));
+                        const audioIds=selection.has(track.id)&&selection.size>1?[...selection]:[track.id];
+                        command("Ricalcola BPM e tonalità"+(audioIds.length>1?" ("+audioIds.length+")":""),async()=>{
+                            await api.library_analysis_start(audioIds);
+                            await monitorAnalysis();
+                        },!track.available);
                         command("Analizza selezione ("+selection.size+")",()=>libraryScanDialog([...selection]),selection.size<2);
                         for(const [field,label,value] of [["bpm","BPM",detail.bpm],["camelot","Camelot",detail.musical_key]]){
                             command("Correggi "+label,async()=>{

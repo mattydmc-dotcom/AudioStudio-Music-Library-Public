@@ -672,7 +672,7 @@ class AutoEnrichment:
                     updated=self._cover(row)
                 elif stage=="audio":
                     result=analyze_track(self.catalog,row["id"],self.ffmpeg,self.ffprobe)
-                    updated=bool(result.get("bpm") or result.get("camelot"))
+                    updated=bool(result.get("bpm") or result.get("camelot") not in (None,"","—"))
                 elif stage=="web":
                     local=effective(self.catalog,row["id"])
                     found=self.web_session.background_search(row["id"],local["artist"],local["title"],local.get("album") or "")
