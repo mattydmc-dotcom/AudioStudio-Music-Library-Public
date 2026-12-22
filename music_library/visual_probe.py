@@ -14,6 +14,19 @@ from PIL import Image, ImageOps
 
 from .metadata_matching import normalize
 
+def _visible_date(value):
+    """Only a standalone, complete calendar date; never infer missing digits."""
+    value=re.sub(r"\s*[-–—]\s*","-",value)
+    value=re.sub(r"\s*\.\s*",".",value)
+    for pattern,fmt in ((r"[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}","%Y-%m-%d"),
+                        (r"[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{4}","%d.%m.%Y")):
+        if re.fullmatch(pattern,value):
+            try:
+                return datetime.strptime(value,fmt)
+            except ValueError:
+                return None
+    return None
+
 
 def parse_text(source, text, artist, release):
     """Return a review-only proposal, rejecting uncertain release identity."""
@@ -47,17 +60,36 @@ def parse_text(source, text, artist, release):
             return None
         index=2
         seen=set()
+        unused=set()
         while index<len(lines):
             match=field_line(lines[index])
             index+=1
             if not match:
+                unused.add(index-1)
                 continue
             field,value=match
             if field in seen:
                 raise ValueError("Campo ripetuto: isolare una release.")
             seen.add(field)
-            # WinRT OCR can place the visible key and value on separate lines.
-            if not value and index<len(lines) and not field_line(lines[index]):
+            # WinRT may emit the complete date BEFORE its visible key.
+            # Only use an adjacent, unused standalone calendar date and
+            # refuse competing values rather than choosing an arbitrary one.
+            if field=="date" and not value:
+                prior=index-2
+                before=_visible_date(lines[prior]) if prior in unused else None
+                after=_visible_date(lines[index]) if index<len(lines) else None
+                if before and after and before!=after:
+                    raise ValueError("Date della release discordanti")
+                if before:
+                    value=lines[prior]
+                    unused.remove(prior)
+                    if after:
+                        index+=1
+                elif after:
+                    value=lines[index]
+                    index+=1
+            # WinRT OCR can also put other keys above their values.
+            elif not value and index<len(lines) and not field_line(lines[index]):
                 value=lines[index]
                 index+=1
             if value:

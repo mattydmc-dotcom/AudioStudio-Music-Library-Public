@@ -20,6 +20,20 @@ class VisualProbeTests(unittest.TestCase):
         self.assertEqual(row["date"],"2026-12-11")
         self.assertEqual(row["catalog"],"ABC123")
 
+    def test_windows_ocr_date_precedes_key(self):
+        for key in ("Release Date","Data di uscita"):
+            row=parse_text("beatport",f"Track\nArtist\n2026-12-11\n{key}\nLabel Exact Label\nABC123\nCatalog","Artist","Track")
+            self.assertEqual(row["year"],2026)
+            self.assertEqual(row["label"],"Exact Label")
+
+    def test_no_guess_from_invalid_or_used_date(self):
+        for text in ("Track\nArtist\n2026-02-31\nRelease Date\nLabel Exact",
+                     "Track\nArtist\nLabel\n2026-12-11\nRelease Date"):
+            row=parse_text("beatport",text,"Artist","Track")
+            self.assertNotIn("year",row)
+        with self.assertRaises(ValueError):
+            parse_text("beatport","Track\nArtist\n2026-12-11\nRelease Date\n2025-12-11\nLabel Exact","Artist","Track")
+
     def test_beatport_split_key_never_taken_as_value(self):
         row=parse_text("beatport","Track\nArtist\nEtichetta\nCatalogo ABC123","Artist","Track")
         self.assertNotIn("label",row)
