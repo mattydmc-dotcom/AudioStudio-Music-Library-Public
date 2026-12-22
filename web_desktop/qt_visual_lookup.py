@@ -1,5 +1,6 @@
 """Isolated visible browser for personal, user-initiated catalogue consultation."""
 import io
+import base64
 import json
 import sys
 import tempfile
@@ -320,6 +321,14 @@ def _probe_result(output, exit_code):
     data=json.loads((output/"risultato.json").read_text(encoding="utf-8"))
     if not isinstance(data,dict):
         raise SourceUnavailable("Risposta visuale non valida")
+    if data.get("_visual_unverified") and (output/"intestazione.png").is_file():
+        with Image.open(output/"intestazione.png") as header:
+            if 100<=header.height<=4096 and header.width<=8192:
+                header=header.convert("RGB")
+                header.thumbnail((1100,500))
+                buffer=io.BytesIO()
+                header.save(buffer,"JPEG",quality=90)
+                data["_header_preview"]="data:image/jpeg;base64,"+base64.b64encode(buffer.getvalue()).decode("ascii")
     artwork=None
     cover_path=output/"copertina.png"
     if cover_path.is_file():

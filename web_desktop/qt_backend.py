@@ -102,6 +102,8 @@ class DesktopBridge:
             data,cover,url=match
             proposal=prepare_proposal(catalog,track_id,data,cover,url,local)
             if not proposal["changes"] and not proposal["artwork"]:
+                if data.get("_visual_unverified"):
+                    return {"status":"no_match","manual_screenshot":True,"message":data.get("_review_reason","Nessun dato leggibile")}
                 return {"status":"complete"}
             review_id=uuid4().hex
             # At most one proposal is retained, no images persisted until confirmation.

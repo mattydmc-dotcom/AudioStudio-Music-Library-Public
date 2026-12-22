@@ -25,7 +25,7 @@ from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings, QWebE
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from qt_visual_lookup import LookupPage, beatport_link_script, BEATPORT_GEOMETRY, _snapshot
 from music_library.visual_metadata import (beatport_search_url, beatport_search_page,
-     beatport_release_url, locate_boxes, read_automatic_beatport_pixels, ocr_engine)
+     beatport_release_url, locate_boxes, read_automatic_beatport_pixels, read_beatport_review_pixels, ocr_engine)
 
 
 def fixture():
@@ -199,7 +199,8 @@ class Probe(QWidget):
         self.deadline.start(32000)
         self.ocr_diagnostics=[]
         self.pool=ThreadPoolExecutor(max_workers=1)
-        self.future=self.pool.submit(read_automatic_beatport_pixels,image,text,cover,self.local,self.engine,self.ocr_diagnostics)
+        reader=read_beatport_review_pixels if self.integrated else read_automatic_beatport_pixels
+        self.future=self.pool.submit(reader,image,text,cover,self.local,self.engine,self.ocr_diagnostics)
         self.ocr_poll=QTimer(self)
         self.ocr_poll.timeout.connect(self.check_ocr)
         self.ocr_poll.start(100)
@@ -225,7 +226,8 @@ class Probe(QWidget):
                 (self.output/"copertina.png").unlink(missing_ok=True)
             else:
                 artwork.save(self.output/"copertina.png")
-        identity="Collaboratore da verificare" if data.get("_artist_unverified") else "Artista e titolo verificati"
+        identity=("Scheda da verificare" if data.get("_visual_unverified") else
+                  "Collaboratore da verificare" if data.get("_artist_unverified") else "Artista e titolo verificati")
         self.finish(True,f"{identity} | Etichetta: {data.get('label','—')} | Anno: {data.get('year','—')}")
 
     def finish(self,ok,message,outcome=None):

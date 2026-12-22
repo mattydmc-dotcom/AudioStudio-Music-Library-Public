@@ -1028,7 +1028,17 @@ function startMusicLibrary() {
                     const note=document.createElement("p");
                     note.textContent=found.mix_unverified?"Versione del mix non indicata nella scheda: verifica prima di confermare.":"Verifica i dati letti dalla pagina prima di confermare.";
                     proposal.append(note);
-                    if(found.artist_unverified){
+                    if(found.visual_unverified){
+                        const warning=document.createElement("p");
+                        warning.textContent="Corrispondenza da verificare: "+(found.review_reason||"OCR incerto")+". Controlla l'intestazione acquisita e seleziona soltanto i dati corretti.";
+                        proposal.append(warning);
+                        if(found.header_preview?.startsWith("data:image/jpeg;base64,")){
+                            const header=document.createElement("img");
+                            header.src=found.header_preview;header.alt="Intestazione acquisita da Beatport";
+                            header.style.cssText="display:block;width:100%;height:auto;object-fit:contain;margin:8px 0";
+                            proposal.append(header);
+                        }
+                    }else if(found.artist_unverified){
                         const warning=document.createElement("p");
                         warning.textContent="Artisti da verificare: nella scheda sono stati letti "+found.artist_read+"; nel brano sono presenti "+found.artist_expected+". Album e anno coincidono. Controlla la fonte, poi seleziona i dati da salvare.";
                         proposal.append(warning);
@@ -1037,7 +1047,7 @@ function startMusicLibrary() {
                     const inputs=[];
                     for(const change of found.changes){
                         const line=document.createElement("label"),check=document.createElement("input");
-                        check.type="checkbox";check.checked=!found.artist_unverified;
+                        check.type="checkbox";check.checked=!found.artist_unverified&&!found.visual_unverified;
                         line.style.display="block";line.append(check,document.createTextNode(" "+(fields[change.field]||change.field)+": "+change.value));
                         proposal.append(line);inputs.push([check,change.field]);
                     }
@@ -1045,7 +1055,7 @@ function startMusicLibrary() {
                     if(found.cover?.startsWith("data:image/jpeg;base64,")){
                         const image=document.createElement("img");image.src=found.cover;image.alt="Copertina proposta";
                         image.style.cssText="display:block;width:130px;height:130px;object-fit:contain;margin:8px 0";
-                        coverCheck=document.createElement("input");coverCheck.type="checkbox";coverCheck.checked=!found.artist_unverified;
+                        coverCheck=document.createElement("input");coverCheck.type="checkbox";coverCheck.checked=!found.artist_unverified&&!found.visual_unverified;
                         const label=document.createElement("label");label.append(coverCheck,document.createTextNode(" Copertina"));
                         proposal.append(image,label);
                     }

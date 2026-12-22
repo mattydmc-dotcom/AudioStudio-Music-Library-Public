@@ -6,7 +6,7 @@ from unittest.mock import patch
 from PIL import Image
 from .catalog import Catalog
 from .metadata_overrides import effective
-from .visual_metadata import (allowed_url, search_url, locate_boxes, read_pixels, read_automatic_beatport_pixels,
+from .visual_metadata import (allowed_url, search_url, locate_boxes, read_pixels, read_automatic_beatport_pixels, read_beatport_review_pixels,
     prepare_proposal, confirm_proposal, public_proposal, beatport_search_url, beatport_release_url, beatport_search_page, screenshot_header_boxes)
 
 
@@ -153,6 +153,42 @@ class VisualMetadataTests(unittest.TestCase):
         data,_=read_automatic_beatport_pixels(self.image,(182,0,400,180),(0,0,180,180),local,"engine")
         self.assertFalse(data.get("_artist_unverified"))
         self.assertEqual(ocr.call_count,2)
+
+    @patch("music_library.visual_metadata.recognize",return_value=
+           "TracK misspelled\nAnother Artist\n2026-12-11\nRelease Date\nLabel Exact LABEL")
+    def test_unverified_header_preserves_label_cover_for_explicit_review(self,ocr):
+        data,cover=read_beatport_review_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine")
+        self.assertTrue(data["_visual_unverified"])
+        self.assertEqual(data["label"],"Exact LABEL")
+        self.assertNotIn("year",data)
+        self.assertNotIn("album",data)
+        self.assertEqual(cover.size,(180,180))
+        proposal=prepare_proposal(self.catalog,self.track,data,cover,
+            "https://www.beatport.com/release/track/123",self.local)
+        public=public_proposal(proposal)
+        self.assertTrue(public["visual_unverified"])
+        self.assertEqual(public["changes"],[{"field":"label","value":"Exact LABEL"}])
+        self.assertTrue(public["cover"])
+        self.assertFalse(effective(self.catalog,self.track)["label"])
+        self.assertEqual(confirm_proposal(self.catalog,proposal,["label"],False,self.root)["updated"],1)
+        self.assertEqual(effective(self.catalog,self.track)["label"],"Exact LABEL")
+
+    @patch("music_library.visual_metadata.recognize",side_effect=[
+        "Wrong title\nArtist\nRelease Date 2026-12-11\nLabel First Label",
+        "Wrong title\nArtist\nRelease Date 2026-12-11\nLabel Second Label"])
+    def test_uncertain_conflicting_label_not_selected(self,ocr):
+        data,cover=read_beatport_review_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine")
+        self.assertTrue(data["_visual_unverified"])
+        self.assertNotIn("label",data)
+        self.assertIn("Etichette OCR discordanti",data["_review_reason"])
+        self.assertIsNotNone(cover)
+
+    @patch("music_library.visual_metadata.recognize",return_value="Track\nArtist\nRelease Date 2026-12-11\nLabel Exact Label")
+    def test_certain_header_stays_on_original_path(self,ocr):
+        data,_=read_beatport_review_pixels(self.image,(182,0,400,180),(0,0,180,180),self.local,"engine")
+        self.assertFalse(data.get("_visual_unverified"))
+        self.assertEqual(data["year"],2026)
+        self.assertEqual(ocr.call_count,1)
 
     def test_viewport_geometry_scales_for_high_dpi(self):
         g={"viewport":[400,200],"cover":[0,0,180,180],"text":[182,0,400,180]}

@@ -242,6 +242,58 @@ def read_automatic_beatport_pixels(image, text_box, cover_box, local, engine, di
     return second
 
 
+def _review_labels(transcripts):
+    """Read only explicitly named label fields; never infer or fix their text."""
+    values=set()
+    for transcript in transcripts:
+        # Diagnostics are bounded; do not use a potentially truncated last line.
+        if len(transcript)>=600 and not transcript.endswith("\n"):
+            transcript=transcript.rpartition("\n")[0]
+        lines=[line.strip() for line in transcript.splitlines() if line.strip()]
+        for index,line in enumerate(lines):
+            match=re.fullmatch(r"(?:Etichetta|Label)(?:\s*:\s*|\s+|$)(.*)",line,re.I)
+            if not match:
+                continue
+            value=match[1].strip()
+            if not value and index+1<len(lines):
+                following=lines[index+1]
+                if not re.match(r"^(?:Etichetta|Label|Catalogo|Catalog|Release Date|Data di uscita|Released)(?:\s|:|$)",following,re.I):
+                    value=following
+            if value and len(value)<=200 and any(c.isalpha() for c in value):
+                values.add(value)
+    return values
+
+
+def read_beatport_review_pixels(image,text_box,cover_box,local,engine,diagnostics=None):
+    """Fallback to a human-reviewed label/cover, not an accepted identity."""
+    readings=diagnostics if diagnostics is not None else []
+    try:
+        return read_automatic_beatport_pixels(image,text_box,cover_box,local,engine,readings)
+    except ValueError as exc:
+        # Only OCR/identity failures qualify; geometry and capture errors do not.
+        if str(exc) not in (
+            "La release non corrisponde esattamente all'identità richiesta.",
+            "Intestazione release non leggibile.","Release diversa da quella già presente",
+            "Dati della release discordanti","Le due letture OCR non coincidono",
+            "Etichetta e data non leggibili","Etichetta non leggibile","Data non leggibile",
+            "Campo ripetuto: isolare una release.","Date della release discordanti"):
+            raise
+        reason=str(exc)
+    labels=_review_labels(readings)
+    artwork=crop(image,cover_box,square=True).convert("RGB")
+    if all(lo==hi for lo,hi in artwork.getextrema()):
+        artwork=None
+    data={"_visual_unverified":True,"_review_reason":reason,"_mix_unverified":True}
+    # A conflict is shown in the review, not resolved by guessing.
+    if len(labels)==1:
+        data["label"]=next(iter(labels))
+    elif len(labels)>1:
+        data["_review_reason"]+=" Etichette OCR discordanti: "+" / ".join(sorted(labels))
+    else:
+        data["_review_reason"]+=" Etichetta non leggibile."
+    return data,artwork
+
+
 def prepare_proposal(catalog,track_id,data,cover,url,local):
     if not ((allowed_url(url) and urlsplit(url).path=="/music") or beatport_release_url(url)):
         raise ValueError("Fonte visuale non valida")
@@ -261,13 +313,17 @@ def prepare_proposal(catalog,track_id,data,cover,url,local):
     return {"provider":"web","external_id":"visual","source_url":url,"track_id":track_id,
             "identity":identity,"changes":changes,"artwork":artwork,"mix_unverified":bool(data.get("_mix_unverified")),
             "artist_unverified":bool(data.get("_artist_unverified")),
-            "artist_read":data.get("artist") if data.get("_artist_unverified") else None}
+            "artist_read":data.get("artist") if data.get("_artist_unverified") else None,
+            "visual_unverified":bool(data.get("_visual_unverified")),
+            "review_reason":data.get("_review_reason"),"header_preview":data.get("_header_preview")}
 
 
 def public_proposal(proposal):
     return {"track_id":proposal["track_id"],"url":proposal["source_url"],
             "mix_unverified":proposal["mix_unverified"],"artist_unverified":proposal.get("artist_unverified",False),
             "artist_read":proposal.get("artist_read"),"artist_expected":proposal["identity"].get("artist"),
+            "visual_unverified":proposal.get("visual_unverified",False),
+            "review_reason":proposal.get("review_reason"),"header_preview":proposal.get("header_preview"),
             "changes":[{"field":x["field"],"value":x["proposed"]} for x in proposal["changes"]],
             "cover":("data:image/jpeg;base64,"+base64.b64encode(proposal["artwork"]).decode("ascii")) if proposal["artwork"] else None}
 
