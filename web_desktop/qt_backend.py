@@ -323,6 +323,8 @@ class DesktopBridge:
         return self._playback
 
     def library_play(self, track_id):
+        if isinstance(track_id,str) and track_id.startswith("episode:"):
+            return self._library_playback().open_episode(track_id[8:])
         return self._library_playback().open(track_id)
 
     def library_shuffle_start(self, total, current):
@@ -341,6 +343,7 @@ class DesktopBridge:
         raise ValueError("Direzione non valida")
 
     def library_playback_waveform(self, track_id):
+        if isinstance(track_id,str) and track_id.startswith("episode:"):return []
         from music_library.view_model import LibraryViewModel
         model = LibraryViewModel(self._library_api().model.catalog)
         model.select(track_id)
@@ -377,7 +380,40 @@ class DesktopBridge:
 
     def library_artwork(self, track_id):
         from app_paths import DATA
+        if isinstance(track_id,str) and track_id.startswith("episode:"):
+            from music_library.episodes import details
+            cover=details(self._library_api().model.catalog,track_id[8:],True)["cover"]
+            return "data:image/png;base64,"+base64.b64encode(cover).decode("ascii") if cover else None
         return self._library_api().artwork(track_id, DATA / 'music_library' / 'covers')
+
+    def library_episode_pick(self, action, number=None):
+        if action=="import":return QFileDialog.getOpenFileName(self._window,"Importa episodio Fragmentation","","Fragmentation (*.frepisode)")[0] or None
+        if action=="audio":return self.library_manage_pick("audio")
+        if action=="export":
+            path=QFileDialog.getSaveFileName(self._window,"Esporta episodio per Mobile","Fragmentation-"+str(number)+".frepisode","Fragmentation (*.frepisode)")[0]
+            return (path if path.lower().endswith(".frepisode") else path+".frepisode") if path else None
+        raise ValueError("Operazione non valida")
+
+    def library_episode(self, action, args):
+        from app_paths import DATA
+        from music_library import episodes
+        catalog=self._library_api().model.catalog
+        if not isinstance(args,list):raise ValueError("Parametri non validi")
+        ops={"list":episodes.list_episodes,"details":episodes.details,"link":episodes.link_track,"export":episodes.export_fragmentation,"update":episodes.update_set,"remove":episodes.remove}
+        if action in ops:
+            if action=="details" and len(args)!=1:raise ValueError("Parametri non validi")
+            return ops[action](catalog,*args)
+        if action=="import" and len(args)==1:return episodes.import_fragmentation(catalog,args[0],DATA/"episode_audio")
+        if action=="add" and len(args)==5:
+            kind,path,title,artist,raw=args
+            probe=next((str(p) for p in (ROOT/"Engine"/"ffprobe.exe",ROOT/"Engine"/"ffprobe") if p.is_file()),None) or shutil.which("ffprobe")
+            if not probe:raise ValueError("FFprobe non disponibile")
+            result=subprocess.check_output([probe,"-v","error","-select_streams","a:0","-show_entries","stream=duration:format=duration","-of","json",str(path)],stderr=subprocess.PIPE,timeout=60,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            meta=json.loads(result);streams=meta.get("streams",[])
+            if not streams:raise ValueError("File audio non valido")
+            duration=float(meta.get("format",{}).get("duration") or streams[0].get("duration") or 0)
+            return episodes.add_set(catalog,kind,path,title,artist,duration,raw)
+        raise ValueError("Operazione non valida")
 
     def library_pick_playlist_destination(self):
         path = QFileDialog.getSaveFileName(self._window, "Esporta playlist", "playlist.m3u8", "Playlist M3U8 (*.m3u8)")[0]

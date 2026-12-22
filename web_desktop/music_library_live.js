@@ -363,7 +363,7 @@ function startMusicLibrary() {
             el("thumb").removeAttribute("src");drawWave([]);
             api.library_playback_waveform(track.id).then(peaks=>{if(serial===playbackSerial)drawWave(peaks);}).catch(()=>{});
             renderPlayback(state);
-            api.library_artwork(track.id).then(src=>{if(serial===playbackSerial&&src?.startsWith("data:image/jpeg;base64,"))el("thumb").src=src;}).catch(()=>{});
+            api.library_artwork(track.id).then(src=>{if(serial===playbackSerial&&(src?.startsWith("data:image/jpeg;base64,")||(track.id.startsWith("episode:")&&src?.startsWith("data:image/png;base64,"))))el("thumb").src=src;}).catch(()=>{});
         }catch(e){if(serial===playbackSerial)el("count").textContent=e.message;}
         finally{if(serial===playbackSerial)playbackBusy=false;}
     }
@@ -1531,6 +1531,78 @@ function startMusicLibrary() {
             sectionFilters={[tag]:true};sidebarSection=null;offset=0;
             sort=tag+"_assigned";descending=true;setMode("hybrid");refresh();
         };
+    }
+    const episodeNames={fragmentation:"Fragmentation",dj:"DJ Set",radio:"Radio Shows"};
+    const episodeTime=seconds=>[Math.floor(seconds/3600),Math.floor(seconds/60)%60,Math.floor(seconds)%60].map(n=>String(n).padStart(2,"0")).join(":");
+    for(const [kind,name] of Object.entries(episodeNames)){
+        let button=[...el("lists").querySelectorAll("button")].find(b=>b.textContent.trim().toLowerCase().includes(name.toLowerCase()));
+        if(!button){button=document.createElement("button");button.textContent=name;el("lists").append(button);}
+        button.disabled=false;button.removeAttribute("title");button.onclick=()=>episodeArchive(kind);
+    }
+    function episodeArchive(kind){
+        const dialog=document.createElement("dialog");dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px;width:min(820px,90vw);max-height:85vh;overflow:auto";
+        const heading=document.createElement("h3");heading.textContent=episodeNames[kind];
+        const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
+        const status=document.createElement("p");status.setAttribute("role","status");status.style.whiteSpace="pre-line";
+        const search=document.createElement("input");search.type="search";search.placeholder="Cerca nell’archivio…";search.style.width="100%";
+        const list=document.createElement("div"),panel=document.createElement("div");
+        const linkId=selection.size===1?[...selection][0]:null;
+        const linkName=visibleTracks.find(t=>t.id===linkId);
+        let busy=false,entries=[];
+        async function run(fn){if(busy)return;busy=true;dialog.querySelectorAll("button").forEach(b=>b.disabled=true);status.textContent="Operazione in corso…";
+            try{await fn();}catch(e){status.textContent=e.message;}finally{busy=false;dialog.querySelectorAll("button").forEach(b=>b.disabled=b.dataset.unavailable==="true");}}
+        function button(parent,label,fn,disabled=false){const b=document.createElement("button");b.textContent=label;b.disabled=disabled;b.dataset.unavailable=String(disabled);b.onclick=()=>run(fn);parent.append(b);return b;}
+        function drawList(){
+            list.replaceChildren();const q=search.value.trim().toLowerCase();const found=entries.filter(e=>(e.title+" "+e.artist).toLowerCase().includes(q));
+            for(const e of found){const row=document.createElement("p");button(row,[e.title,e.artist].filter(Boolean).join(" — ")+" · "+episodeTime(e.duration)+(e.available?"":" · Non disponibile"),()=>show(e.id));list.append(row);}
+            if(!found.length)list.textContent="Nessun episodio nell’archivio.";
+        }
+        async function reload(){entries=await api.library_episode("list",[kind]);drawList();status.textContent=entries.length+" elementi nell’archivio.";}
+        async function playAt(e,time){
+            const track={id:"episode:"+e.id,title:e.title,artist:e.artist,available:e.available};
+            if(playbackId!==track.id){await playTrack(track);if(playbackId!==track.id)throw Error("Riproduzione non disponibile.");}
+            let state=await api.library_playback_status();
+            for(let i=0;i<30&&state.track_id===track.id&&(!state.seekable||state.pending);i++){await new Promise(r=>setTimeout(r,200));state=await api.library_playback_status();}
+            if(state.track_id!==track.id)throw Error("Riproduzione cambiata.");
+            if(state.error)throw Error(state.error);
+            if(time!==null){if(!state.seekable||time*1000>=state.duration)throw Error("Timestamp non raggiungibile nel file audio.");renderPlayback(await api.library_playback_seek(time*1000));state=await api.library_playback_status();}
+            if(!state.playing&&!state.pending)renderPlayback(await api.library_playback_toggle());
+            status.textContent="In riproduzione: "+e.title+(time!==null?" · "+formatTime(time*1000):"");
+        }
+        async function show(id){
+            const e=await api.library_episode("details",[id]);panel.replaceChildren();
+            const title=document.createElement("h3");title.textContent=[e.title,e.artist].filter(Boolean).join(" — ");panel.append(document.createElement("hr"),title);
+            if(e.has_cover){const image=document.createElement("img");image.alt="Grafica originale dell’episodio";image.style.cssText="width:140px;max-width:100%;height:auto;border-radius:4px";panel.append(image);const data=await api.library_artwork("episode:"+id);if(data?.startsWith("data:image/png;base64,"))image.src=data;}
+            const actions=document.createElement("div");actions.className="actions";actions.style.flexWrap="wrap";
+            button(actions,"Riproduci",()=>playAt(e,null),!e.available);
+            if(kind==="fragmentation")button(actions,"Esporta .frepisode per Mobile…",async()=>{const path=await api.library_episode_pick("export",e.number);if(!path){status.textContent="Operazione annullata.";return;}const r=await api.library_episode("export",[e.id,path]);status.textContent="Pacchetto pronto per Mobile:\n"+r.path;},!e.available);
+            if(kind!=="fragmentation")button(actions,"Modifica dati e tracklist…",()=>editGeneric(e));
+            button(actions,"Rimuovi dall’archivio",async()=>{if(!confirm("Rimuovere questo elemento dall’archivio? I file audio originali non verranno cancellati.")){status.textContent="Operazione annullata.";return;}if(playbackId==="episode:"+id)throw Error("Arresta la riproduzione selezionando prima un altro brano.");await api.library_episode("remove",[id]);panel.replaceChildren();await reload();});
+            panel.append(actions);
+            const chapters=document.createElement("div");
+            if(!e.chapters.length)chapters.textContent="Nessuna tracklist con timestamp.";
+            for(const c of e.chapters){
+                const row=document.createElement("p");button(row,c.label+" · "+c.name,()=>playAt(e,c.t),!e.available);
+                if(c.track_id){const linked=document.createElement("span");linked.textContent=" · Associato: "+[c.linked_artist,c.linked_title].filter(Boolean).join(" — ")+" ";row.append(linked);button(row,"Scollega",async()=>{await api.library_episode("link",[id,c.t,null]);await show(id);});}
+                else if(linkId&&linkName)button(row,"Associa brano selezionato",async()=>{if(confirm("Associare "+linkName.artist+" — "+linkName.title+" a "+c.name+"?")){await api.library_episode("link",[id,c.t,linkId]);await show(id);}});
+                chapters.append(row);
+            }
+            panel.append(chapters);status.textContent=e.available?"Tracklist: "+e.chapters.length+" brani":"Audio non disponibile: reimporta il file o l’episodio originale.";
+        }
+        function genericForm(path,existing=null){
+            panel.replaceChildren();const title=document.createElement("input"),artist=document.createElement("input"),raw=document.createElement("textarea");
+            title.placeholder="Titolo del set o radio show";title.value=existing?existing.title:path.split(/[\\/]/).pop().replace(/\.[^.]+$/,"");title.maxLength=512;artist.placeholder="Artista / DJ";artist.maxLength=512;artist.value=existing?.artist||"";raw.placeholder="Tracklist facoltativa, una riga per brano: 00:00:00 Artista – Titolo";raw.rows=8;raw.value=existing?existing.chapters.map(c=>c.label+" "+c.name).join("\n"):"";raw.style.width="100%";
+            for(const input of [title,artist,raw]){input.style.display="block";input.style.width="100%";panel.append(input);}
+            button(panel,"Salva nell’archivio",async()=>{if(!title.value.trim())throw Error("Inserisci il titolo.");if(existing){await api.library_episode("update",[existing.id,title.value,artist.value,raw.value]);await reload();await show(existing.id);}else{const r=await api.library_episode("add",[kind,path,title.value,artist.value,raw.value]);await reload();await show(r.id);}});status.textContent="Inserisci i dati del set. Il file originale resta nella sua posizione.";
+        }
+        function editGeneric(e){genericForm(e.audio_path,e);}
+        async function addGeneric(){
+            const path=await api.library_episode_pick("audio");if(!path){status.textContent="Operazione annullata.";return;}genericForm(path);
+        }
+        if(kind==="fragmentation")button(controls,"Importa .frepisode…",async()=>{const path=await api.library_episode_pick("import");if(!path){status.textContent="Operazione annullata.";return;}const r=await api.library_episode("import",[path]);await reload();await show(r.id);status.textContent=(r.updated?"Episodio aggiornato: ":"Episodio importato: ")+r.number+" · "+r.chapters+" brani";});
+        else button(controls,"Aggiungi file audio…",addGeneric);
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();controls.append(close);
+        search.oninput=drawList;dialog.append(heading,controls,search,status,list,panel);dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.addEventListener("cancel",e=>{if(busy)e.preventDefault();});document.body.append(dialog);dialog.showModal();run(reload);
     }
     const ratingSection=document.createElement("details");
     ratingSection.id="rating-playlists";

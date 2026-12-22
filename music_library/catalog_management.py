@@ -80,6 +80,9 @@ def _merge_untouched_duplicate(c, keeper, duplicate):
     for table in ('playlist_items','metadata_overrides','track_tags','analysis_corrections','cover_art_sources'):
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() and c.execute('SELECT 1 FROM '+table+' WHERE track_id=?',(other,)).fetchone():
             raise ValueError('Il duplicato contiene dati o associazioni da preservare: fusione annullata')
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episodes'").fetchone():
+        if c.execute("SELECT 1 FROM episodes e,json_each(e.chapters) ch WHERE json_extract(ch.value,'$.track_id')=? LIMIT 1",(other,)).fetchone():
+            raise ValueError('Il duplicato è associato a un episodio: fusione annullata')
     original=c.execute('SELECT * FROM tracks WHERE id=?',(keep,)).fetchone();incoming=c.execute('SELECT * FROM tracks WHERE id=?',(other,)).fetchone()
     # The original title is deliberately retained (a renamed untagged file may
     # have a different filename-derived title). Check every other field.

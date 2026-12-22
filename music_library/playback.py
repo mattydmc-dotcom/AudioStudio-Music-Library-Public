@@ -36,6 +36,16 @@ class LibraryPlayback(QObject):
         self.track_id = track_id
         return self.snapshot()
 
+    def open_episode(self, episode_id):
+        self._check_thread()
+        from .episodes import details
+        episode=details(self.catalog,episode_id)
+        if not episode["available"]:raise ValueError("File audio non disponibile: reimporta l’episodio")
+        self.error=""
+        self.engine.open(episode["audio_path"])
+        self.track_id="episode:"+episode_id
+        return self.snapshot()
+
     def snapshot(self):
         self._check_thread()
         p = self.engine.player
