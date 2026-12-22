@@ -58,6 +58,12 @@ function startMusicLibrary() {
         document.body.className = mode;
         document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
     }
+    function displayBpm(value) {
+        return Number.isFinite(value)&&value>0?Math.round(value):null;
+    }
+    function preciseBpmTitle(value) {
+        return displayBpm(value)===null?"":"BPM preciso: "+String(value).replace(".",",");
+    }
     function readBpm(text) {
         const input = text.trim();
         if (!input) return null;
@@ -122,7 +128,8 @@ function startMusicLibrary() {
             let rowToReselect = null;
             for (const [i, track] of result.items.entries()) {
                 const tr = document.createElement("tr");
-                for (const value of [offset+i+1,track.title,track.artist,track.album,track.label,track.genre,track.bpm,track.musical_key,track.favorite?"♥":"♡","★".repeat(track.rating||0),track.year]) cell(tr,value);
+                for (const value of [offset+i+1,track.title,track.artist,track.album,track.label,track.genre,displayBpm(track.bpm),track.musical_key,track.favorite?"♥":"♡","★".repeat(track.rating||0),track.year]) cell(tr,value);
+                tr.children[6].title=preciseBpmTitle(track.bpm);
                 const titleCell = tr.children[1];
                 const titleWrap = document.createElement("div");
                 titleWrap.className = "trackcell";
@@ -210,7 +217,7 @@ function startMusicLibrary() {
                     const heart=actions.children[1];heart.disabled=false;heart.textContent=detail.favorite?"♥":"♡";heart.onclick=()=>savePersonal({favorite:!detail.favorite});
                     const seconds=Number.isFinite(detail.duration)?Math.floor(detail.duration):null;
                     const duration=seconds===null?"—":Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
-                    for (const [label,value] of [["BPM",detail.bpm],["Tonalità",detail.musical_key],["Durata",duration],["Formato",detail.format],["Dimensione",null],["Valutazione","★".repeat(detail.rating||0)+"☆".repeat(5-(detail.rating||0))],["Tag",null]]) {
+                    for (const [label,value] of [["BPM",displayBpm(detail.bpm)],["Tonalità",detail.musical_key],["Durata",duration],["Formato",detail.format],["Dimensione",null],["Valutazione","★".repeat(detail.rating||0)+"☆".repeat(5-(detail.rating||0))],["Tag",null]]) {
                         const line=document.createElement("div");line.className="detailrow";
                         if(label==="Valutazione"){
                             const caption=document.createElement("span");caption.textContent=label;line.append(caption);
@@ -233,6 +240,7 @@ function startMusicLibrary() {
                             line.append(controls);el("detail").append(line);continue;
                         }
                         for(const text of [label,value??"—"]){const span=document.createElement("span");span.textContent=text;line.append(span);}
+                        if(label==="BPM")line.lastElementChild.title=preciseBpmTitle(detail.bpm);
                         el("detail").append(line);
                     }
                     const more=actions.lastElementChild;
