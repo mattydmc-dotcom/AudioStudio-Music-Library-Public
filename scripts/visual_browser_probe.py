@@ -216,18 +216,6 @@ class Probe(QWidget):
             transcript=" | ".join(x.replace("\n"," / ").strip() for x in self.ocr_diagnostics)
             message="Scheda "+str(len(self.visited))+": "+reason+(" — OCR: "+transcript[:650] if transcript else "")
             self.failures.append(message)
-            # Other distinct visible releases are only useful if identity or
-            # album mismatch. Never retry a site/load error or OCR engine error.
-            if self.integrated and len(self.visited)<3 and reason in (
-                "La release non corrisponde esattamente all'identità richiesta.",
-                "Release diversa da quella già presente"):
-                self.pool.shutdown(wait=False,cancel_futures=True)
-                self.pool=None
-                self.phase="search"
-                self.status.setText("Scheda non corrispondente; ricerca di un'altra release…")
-                self.deadline.start(12000)
-                self.view.load(QUrl(self.search_url))
-                return
             self.finish(False," || ".join(self.failures),"no_match");return
         except RuntimeError as err:
             self.finish(False,"OCR non disponibile: "+str(err));return
@@ -237,7 +225,8 @@ class Probe(QWidget):
                 (self.output/"copertina.png").unlink(missing_ok=True)
             else:
                 artwork.save(self.output/"copertina.png")
-        self.finish(True,f"Artista e titolo verificati | Etichetta: {data.get('label','—')} | Anno: {data.get('year','—')}")
+        identity="Collaboratore da verificare" if data.get("_artist_unverified") else "Artista e titolo verificati"
+        self.finish(True,f"{identity} | Etichetta: {data.get('label','—')} | Anno: {data.get('year','—')}")
 
     def finish(self,ok,message,outcome=None):
         if self.done:return

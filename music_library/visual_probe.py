@@ -28,7 +28,7 @@ def _visible_date(value):
     return None
 
 
-def parse_text(source, text, artist, release):
+def parse_text(source, text, artist, release, allow_partial_artists=False):
     """Return a review-only proposal, rejecting uncertain release identity."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if source == "elektrobeats":
@@ -98,10 +98,23 @@ def parse_text(source, text, artist, release):
         raise ValueError("Fonte non supportata")
     def artist_key(value):
         return normalize(re.sub(r"\s*(?:&|,|\band\b)\s*", " ", value or "", flags=re.I))
+    mismatch="La release non corrisponde esattamente all'identità richiesta."
     if (not artist_key(artist) or not normalize(release) or
-            artist_key(result.get("artist")) != artist_key(artist) or
             normalize(result.get("album")) != normalize(release)):
-        raise ValueError("La release non corrisponde esattamente all'identità richiesta.")
+        raise ValueError(mismatch)
+    if artist_key(result.get("artist")) != artist_key(artist):
+        # Only a review candidate for an omitted collaborator, never a fuzzy
+        # artist match. The caller must also verify the known release and year.
+        def artist_list(value):
+            return [normalize(part) for part in re.split(r"\s*(?:&|,|\band\b)\s*",value or "",flags=re.I) if normalize(part)]
+        wanted=artist_list(artist)
+        seen=artist_list(result.get("artist"))
+        if not (source=="beatport" and allow_partial_artists and len(seen)>=1
+                and len(wanted)==len(seen)+1 and len(set(wanted))==len(wanted)
+                and len(set(seen))==len(seen) and set(seen)<set(wanted)
+                and [part for part in wanted if part in seen]==seen):
+            raise ValueError(mismatch)
+        result["_artist_unverified"]=True
     date = result.get("date","")
     if source=="beatport":
         # Only normalize whitespace surrounding visible date separators.

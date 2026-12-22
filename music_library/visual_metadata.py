@@ -145,7 +145,7 @@ def recognize(file,engine):
         raise RuntimeError("OCR locale non disponibile o non riuscito") from exc
 
 
-def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats", diagnostics=None):
+def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats", diagnostics=None, allow_partial_artists=False):
     """Read an isolated single-release card, reject ambiguous editions."""
     text_img=ImageOps.grayscale(crop(image,text_box))
     if text_img.resize((1,1)).getpixel((0,0))<100: # dark background
@@ -165,7 +165,7 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
     if source=="elektrobeats" and not any(line.strip()=="Type: Single" for line in text.splitlines()):
         raise ValueError("La scheda non identifica un singolo")
     try:
-        data=parse_text(source,text,local["artist"],local["title"])
+        data=parse_text(source,text,local["artist"],local["title"],allow_partial_artists)
     except ValueError:
         # Original/extended versions are often omitted on the single's cover.
         # This is only a candidate, never automatic confirmation of the mix.
@@ -174,8 +174,15 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
                 if source=="elektrobeats" else [line.strip() for line in text.splitlines() if line.strip()][:1])
         if version not in ("original mix","extended mix","extended","original") or len(titles)!=1 or normalize(titles[0])!=base:
             raise
-        data=parse_text(source,text,local["artist"],titles[0])
+        data=parse_text(source,text,local["artist"],titles[0],allow_partial_artists)
         data["_mix_unverified"]=True
+    if data.get("_artist_unverified"):
+        # An omitted collaborator never establishes exact identity. Require
+        # both independently known album and year, plus readable label.
+        if (is_missing(local.get("album")) or normalize(local["album"])!=normalize(data["album"])
+                or is_missing(local.get("year")) or not data.get("year")
+                or normalize(local["year"])!=normalize(data["year"]) or not data.get("label")):
+            raise ValueError("La release non corrisponde esattamente all'identità richiesta.")
     if source=="beatport":
         # The release header does not prove which mix is present. Only
         # propose reliable fields. If the year already exists, an unreadable
@@ -202,19 +209,37 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
 def read_automatic_beatport_pixels(image, text_box, cover_box, local, engine, diagnostics=None):
     """Retry a missing field once with a compact upper text panel.
 
-    Leave the manual screenshot reader unchanged. Both attempts require the
-    same identity, date and label validation; never infer or combine fields.
+    Leave the manual screenshot reader unchanged. An omitted collaborator
+    may be proposed only for explicit review with corroborating album/year.
     """
+    candidate=None
     try:
-        return read_pixels(image,text_box,cover_box,local,engine,"beatport",diagnostics)
+        candidate=read_pixels(image,text_box,cover_box,local,engine,"beatport",diagnostics,allow_partial_artists=True)
+        if not candidate[0].get("_artist_unverified"):
+            return candidate
     except ValueError as exc:
-        if str(exc) not in ("Data non leggibile","Etichetta non leggibile","Etichetta e data non leggibili"):
+        if str(exc) not in ("Data non leggibile","Etichetta non leggibile","Etichetta e data non leggibili",
+                           "La release non corrisponde esattamente all'identità richiesta."):
             raise
     left,top,right,bottom=text_box
     compact=(left,top,right,top+round((bottom-top)*0.60))
     if diagnostics is not None:
         diagnostics.append("Secondo tentativo: pannello superiore compatto")
-    return read_pixels(image,compact,cover_box,local,engine,"beatport",diagnostics)
+    try:
+        second=read_pixels(image,compact,cover_box,local,engine,"beatport",diagnostics,
+                           allow_partial_artists=candidate is None)
+    except ValueError as exc:
+        if candidate is not None and str(exc) in (
+                "La release non corrisponde esattamente all'identità richiesta.",
+                "Data non leggibile","Etichetta non leggibile","Etichetta e data non leggibili"):
+            return candidate
+        raise
+    if candidate is not None:
+        # Never silently choose between different label/date readings.
+        for key in ("label","year"):
+            if candidate[0].get(key) and second[0].get(key) and candidate[0][key]!=second[0][key]:
+                raise ValueError("Le due letture OCR non coincidono")
+    return second
 
 
 def prepare_proposal(catalog,track_id,data,cover,url,local):
@@ -234,12 +259,16 @@ def prepare_proposal(catalog,track_id,data,cover,url,local):
         cover.save(buffer,"JPEG",quality=90)
         artwork=buffer.getvalue()
     return {"provider":"web","external_id":"visual","source_url":url,"track_id":track_id,
-            "identity":identity,"changes":changes,"artwork":artwork,"mix_unverified":bool(data.get("_mix_unverified"))}
+            "identity":identity,"changes":changes,"artwork":artwork,"mix_unverified":bool(data.get("_mix_unverified")),
+            "artist_unverified":bool(data.get("_artist_unverified")),
+            "artist_read":data.get("artist") if data.get("_artist_unverified") else None}
 
 
 def public_proposal(proposal):
     return {"track_id":proposal["track_id"],"url":proposal["source_url"],
-            "mix_unverified":proposal["mix_unverified"],"changes":[{"field":x["field"],"value":x["proposed"]} for x in proposal["changes"]],
+            "mix_unverified":proposal["mix_unverified"],"artist_unverified":proposal.get("artist_unverified",False),
+            "artist_read":proposal.get("artist_read"),"artist_expected":proposal["identity"].get("artist"),
+            "changes":[{"field":x["field"],"value":x["proposed"]} for x in proposal["changes"]],
             "cover":("data:image/jpeg;base64,"+base64.b64encode(proposal["artwork"]).decode("ascii")) if proposal["artwork"] else None}
 
 

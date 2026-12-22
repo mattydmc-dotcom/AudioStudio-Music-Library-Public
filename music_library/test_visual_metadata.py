@@ -128,7 +128,31 @@ class VisualMetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_automatic_beatport_pixels(self.image,(182,0,400,180),
                      (0,0,180,180),self.local,"engine")
-        self.assertEqual(ocr.call_count,1)
+        self.assertEqual(ocr.call_count,2)
+
+    @patch("music_library.visual_metadata.recognize",return_value=
+           "Track\nArtist A, Artist C\n2026-12-11\nRelease Date\nLabel Exact Label")
+    def test_partial_collaborator_requires_known_album_year_and_manual_review(self,ocr):
+        local={**self.local,"artist":"Artist A and Artist B and Artist C","title":"Track (Extended Mix)","album":"Track","year":2026}
+        data,_=read_automatic_beatport_pixels(self.image,(182,0,400,180),(0,0,180,180),local,"engine")
+        self.assertTrue(data["_artist_unverified"])
+        self.assertEqual(data["label"],"Exact Label")
+        self.assertEqual(data["artist"],"Artist A, Artist C")
+        for changed in ({"year":None},{"year":2025},{"album":None},{"album":"Wrong"},
+                        {"artist":"Artist A and Artist D"}):
+            with self.assertRaises(ValueError):
+                read_automatic_beatport_pixels(self.image,(182,0,400,180),(0,0,180,180),{**local,**changed},"engine")
+        with self.assertRaises(ValueError):
+            read_pixels(self.image,(182,0,400,180),(0,0,180,180),local,"engine","beatport")
+
+    @patch("music_library.visual_metadata.recognize",side_effect=[
+        "Track\nArtist A, Artist C\n2026-12-11\nRelease Date\nLabel Exact Label",
+        "Track\nArtist A, Artist B, Artist C\nRelease Date 2026-12-11\nLabel Exact Label"])
+    def test_partial_collaborator_second_read_recovers_exact_identity(self,ocr):
+        local={**self.local,"artist":"Artist A and Artist B and Artist C","album":"Track","year":2026}
+        data,_=read_automatic_beatport_pixels(self.image,(182,0,400,180),(0,0,180,180),local,"engine")
+        self.assertFalse(data.get("_artist_unverified"))
+        self.assertEqual(ocr.call_count,2)
 
     def test_viewport_geometry_scales_for_high_dpi(self):
         g={"viewport":[400,200],"cover":[0,0,180,180],"text":[182,0,400,180]}
