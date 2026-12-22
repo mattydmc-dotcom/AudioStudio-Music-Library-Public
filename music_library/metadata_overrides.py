@@ -103,7 +103,7 @@ def reset(catalog, track_id, fields):
             return {"reset":0}
         count = 0
         for field in chosen:
-            count += c.execute("DELETE FROM metadata_overrides WHERE track_id=? AND field=?", (track_id,field)).rowcount
+            count += c.execute("DELETE FROM metadata_overrides WHERE track_id=? AND field=? AND provider<>'manual'", (track_id,field)).rowcount
         return {"reset":count}
 
 WEB_FIELDS = ("album", "label", "genre", "year")

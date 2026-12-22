@@ -438,6 +438,30 @@ class DesktopBridge:
             raise ValueError("Metadati non validi")
         return update(self._library_api().model.catalog,track_ids,**changes)
 
+    def library_manage_pick(self, kind):
+        if kind=="backup":
+            target=QFileDialog.getSaveFileName(self._window,"Crea backup libreria","Music-Library.asbackup","Backup AudioStudio (*.asbackup)")[0]
+            return (target if target.lower().endswith(".asbackup") else target+".asbackup") if target else None
+        if kind=="restore":
+            return QFileDialog.getOpenFileName(self._window,"Apri backup libreria","","Backup AudioStudio (*.asbackup)")[0] or None
+        if kind=="audio":
+            return QFileDialog.getOpenFileName(self._window,"Individua file audio originale","","Audio (*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.aiff *.aif)")[0] or None
+        raise ValueError("Operazione non valida")
+
+    def library_manage(self, action, args):
+        from app_paths import DATA
+        from music_library import catalog_management as management, catalog_backup as backup
+        catalog=self._library_api().model.catalog
+        if not isinstance(args,list):raise ValueError("Parametri non validi")
+        operations={"edit":management.edit_metadata,"review":management.inspect_locations,"check":management.check_missing,"relink":management.relink}
+        if action in operations:return operations[action](catalog,*args)
+        if action=="backup" and len(args)==1:return backup.create(catalog,DATA/"music_library"/"covers",args[0])
+        if action=="restore" and len(args)==2:
+            result=backup.restore(*args)
+            result["active_path"]=str(catalog.path.parent)
+            return result
+        raise ValueError("Operazione non valida")
+
     def library_set_tag(self, track_ids, tag, enabled):
         from music_library.tags import set_tag
         return set_tag(self._library_api().model.catalog, track_ids, tag, enabled)

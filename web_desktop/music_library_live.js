@@ -180,6 +180,8 @@ function startMusicLibrary() {
                     const ratingLabel=document.createElement("p");ratingLabel.textContent="Valutazione";personal.append(ratingLabel);
                     for(let rating=0;rating<=5;rating++)addCommand(rating===0?"Azzera":"★".repeat(rating),{rating});
                     dialog.append(personal);
+                    const edit=document.createElement("button");edit.textContent="Modifica metadati…";
+                    edit.onclick=()=>{dialog.close();editTrackMetadata(ids,track);};dialog.append(edit);
                     const close=document.createElement("button");close.textContent="Annulla";close.onclick=()=>dialog.close();dialog.append(close);
                     dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
                 };
@@ -265,6 +267,7 @@ function startMusicLibrary() {
                         command("Cerca su Beatport",()=>api.library_web_search(track.id,"beatport"));
                         command("Cerca su Traxsource",()=>api.library_web_search(track.id,"traxsource"));
                         command("Ripristina metadati online",()=>discogsReset(track.id));
+                        command("Modifica metadati…",()=>editTrackMetadata(selection.has(track.id)?[...selection]:[track.id],track));
                         command("Analizza brano",()=>libraryScanDialog([track.id]));
                         const audioIds=selection.has(track.id)&&selection.size>1?[...selection]:[track.id];
                         command("Ricalcola BPM e tonalità"+(audioIds.length>1?" ("+audioIds.length+")":""),()=>audioAnalysisDialog(audioIds),!track.available);
@@ -1777,6 +1780,65 @@ function startMusicLibrary() {
             el("count").textContent = e.message;
         });
     };
+    function editTrackMetadata(ids, track){
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px;width:min(560px,88vw);max-height:85vh;overflow:auto";
+        const heading=document.createElement("h3");heading.textContent="Modifica metadati · "+ids.length+" brani";
+        const explanation=document.createElement("p");explanation.textContent="Seleziona solo i campi da modificare. I file audio originali non cambiano.";
+        dialog.append(heading,explanation);
+        const fields=[];
+        for(const [key,name] of [["title","Titolo"],["artist","Artista"],["album","Release"],["label","Etichetta"],["genre","Genere"],["year","Anno"]]){
+            const row=document.createElement("div");row.className="detailrow";
+            const label=document.createElement("label"),check=document.createElement("input");check.type="checkbox";label.append(check,document.createTextNode(" "+name));
+            const input=document.createElement("input");input.type="text";input.disabled=true;input.maxLength=key==="year"?4:4096;input.value=ids.length===1?(track[key]??""):"";input.setAttribute("aria-label",name);check.onchange=()=>{input.disabled=!check.checked;if(check.checked)input.focus();};
+            fields.push({key,check,input});row.append(label,input);dialog.append(row);
+        }
+        const label=document.createElement("label"),missing=document.createElement("input");missing.type="checkbox";missing.checked=ids.length>1;label.append(missing,document.createTextNode(" Compila solo campi mancanti"));
+        const status=document.createElement("p");status.setAttribute("role","status");
+        const controls=document.createElement("div");controls.className="actions";
+        const save=document.createElement("button"),close=document.createElement("button");save.textContent="Salva";close.textContent="Chiudi";close.onclick=()=>dialog.close();controls.append(save,close);
+        let busy=false;
+        save.onclick=async()=>{
+            const changes={};
+            for(const {key,check,input} of fields){if(!check.checked)continue;const value=input.value.trim();if(!value||(key==="year"&&!/^\d{4}$/.test(value))){status.textContent="Inserisci un valore valido per ogni campo selezionato.";return;}changes[key]=key==="year"?Number(value):value;}
+            if(!Object.keys(changes).length){status.textContent="Seleziona almeno un campo.";return;}
+            if(!missing.checked&&ids.length>1&&!confirm("Sostituire i campi selezionati su "+ids.length+" brani?"))return;
+            busy=true;save.disabled=close.disabled=true;status.textContent="Salvataggio…";
+            try{const result=await api.library_manage("edit",[ids,changes,missing.checked]);dialog.close();await refreshFilterOptions();await refresh(track.id);el("count").textContent+=" · Metadati aggiornati: "+result.updated+" brani, "+result.fields+" campi";}
+            catch(e){status.textContent=e.message;}finally{busy=false;save.disabled=close.disabled=false;}
+        };
+        dialog.append(label,status,controls);dialog.addEventListener("cancel",e=>{if(busy)e.preventDefault();});dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
+    }
+    function libraryMaintenance(){
+        const dialog=document.createElement("dialog");dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;padding:24px;width:min(780px,90vw);max-height:85vh;overflow:auto";
+        const title=document.createElement("h3");title.textContent="Gestione libreria";
+        const controls=document.createElement("div");controls.className="actions";controls.style.flexWrap="wrap";
+        const status=document.createElement("p");status.setAttribute("role","status");status.style.whiteSpace="pre-line";
+        const list=document.createElement("div");const nav=document.createElement("div");nav.className="actions";
+        let mode="duplicates",offset=0,total=0,busy=false;
+        const button=(container,label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=()=>run(fn);container.append(b);return b;};
+        async function run(fn){if(busy)return;busy=true;dialog.querySelectorAll("button").forEach(b=>b.disabled=true);status.textContent="Operazione in corso…";
+            try{await fn();}catch(e){status.textContent=e.message;}finally{busy=false;dialog.querySelectorAll("button").forEach(b=>b.disabled=false);prev.disabled=offset===0;next.disabled=offset+100>=total;}}
+        async function render(){
+            const result=await api.library_manage("review",[mode,offset,100]);total=result.total;list.replaceChildren();
+            status.textContent=mode==="duplicates"?total+" posizioni con file identici (SHA-256). Nessun file verrà eliminato.":total+" posizioni non disponibili. Ricollega solo file identici all’originale.";
+            let digest=null;
+            for(const item of result.items){
+                if(mode==="duplicates"&&item.digest!==digest){digest=item.digest;const h=document.createElement("h4");h.textContent="File identici · "+digest.slice(0,12);list.append(h);}
+                const row=document.createElement("p");row.style.overflowWrap="anywhere";const name=document.createElement("strong");name.textContent=[item.artist,item.title].filter(Boolean).join(" — ");row.append(name,document.createElement("br"),document.createTextNode(item.path+(item.available?"":" (non disponibile)")));
+                if(!item.available){const b=document.createElement("button");b.textContent="Ricollega file…";b.onclick=()=>run(async()=>{const path=await api.library_manage_pick("audio");if(!path){status.textContent="Operazione annullata.";return;}if(!confirm("Ricollegare il percorso selezionato? Il file verrà controllato tramite SHA-256.")){status.textContent="Operazione annullata.";return;}try{await api.library_manage("relink",[item.id,path]);}catch(e){if(!e.message.includes("Destinazione già catalogata"))throw e;if(!confirm("Il file è già catalogato. Unire il duplicato nel brano originale? Solo se non ci sono dati personali o conflitti. Nessun file audio verrà cancellato.")){status.textContent="Operazione annullata.";return;}await api.library_manage("relink",[item.id,path,true]);}offset=0;await render();await refresh();});row.append(document.createElement("br"),b);}
+                list.append(row);
+            }
+        }
+        button(controls,"Duplicati",async()=>{mode="duplicates";offset=0;await render();});
+        button(controls,"File non disponibili",async()=>{mode="missing";offset=0;await render();});
+        button(controls,"Verifica percorsi",async()=>{const report=await api.library_manage("check",[]);mode="missing";offset=0;await render();status.textContent+="\nControllati: "+report.checked+" · Nuovi non disponibili: "+report.missing+" · Errori: "+report.errors;await refresh();});
+        button(controls,"Crea backup…",async()=>{const path=await api.library_manage_pick("backup");if(!path){status.textContent="Operazione annullata.";return;}const r=await api.library_manage("backup",[path]);status.textContent="Backup verificato: "+r.path+"\nBrani: "+r.tracks+" · Copertine: "+r.covers+" · Copertine già mancanti: "+r.missing_covers+". I file audio non sono inclusi.";});
+        button(controls,"Ripristina backup…",async()=>{const archive=await api.library_manage_pick("restore");if(!archive){status.textContent="Operazione annullata.";return;}const folder=await api.pick_folder();if(!folder){status.textContent="Operazione annullata.";return;}const r=await api.library_manage("restore",[archive,folder]);status.textContent="Ripristino verificato in una cartella separata:\n"+r.path+"\nBrani: "+r.tracks+" · Copertine: "+r.covers+"\nIl catalogo attivo NON è stato sostituito. Per utilizzarlo, chiudi tutte le finestre di Music Library. Rinomina la cartella attiva senza cancellarla, poi copia la cartella music_library ripristinata al suo posto. Non unire le due cartelle.\nCartella attiva: "+r.active_path;});
+        const prev=button(nav,"‹ Precedenti",async()=>{offset=Math.max(0,offset-100);await render();});const next=button(nav,"Successivi ›",async()=>{offset+=100;await render();});
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
+        dialog.append(title,controls,status,list,nav,close);dialog.addEventListener("cancel",e=>{if(busy)e.preventDefault();});dialog.addEventListener("close",()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();run(render);
+    }
     const monitorButton=document.createElement("button");
     monitorButton.textContent="Cartelle monitorate";
     el("nav").append(monitorButton);
@@ -1801,7 +1863,8 @@ function startMusicLibrary() {
             };
             await render();
             const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
-            dialog.append(heading,explanation,list,close);
+            const maintenance=document.createElement("button");maintenance.textContent="Gestione libreria…";maintenance.onclick=()=>{dialog.close();libraryMaintenance();};
+            dialog.append(heading,explanation,list,maintenance,close);
             dialog.addEventListener("close",()=>dialog.remove(),{once:true});
             document.body.append(dialog);dialog.showModal();
         }catch(e){el("count").textContent=e.message;}
