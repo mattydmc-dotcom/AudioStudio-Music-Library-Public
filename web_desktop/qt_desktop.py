@@ -49,6 +49,9 @@ class AudioView(QWebEngineView):
             super().dropEvent(event)
 
 def main():
+    if "--visual-child" in sys.argv:
+        from scripts.visual_browser_probe import main as visual_main
+        return visual_main(["--library-request",sys.argv[sys.argv.index("--visual-child")+1]])
     app = QApplication(sys.argv)
     view = AudioView()
     view.setAcceptDrops(True)

@@ -8,6 +8,7 @@ import argparse
 import base64
 import io
 import json
+import re
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -42,15 +43,16 @@ def fixture():
 
 
 class Probe(QWidget):
-    def __init__(self, app, output, local, engine, offline=False):
+    def __init__(self, app, output, local, engine, offline=False, integrated=False):
         super().__init__()
         self.app, self.output, self.local, self.engine, self.offline = app,output,local,engine,offline
+        self.integrated = integrated
         self.done = False
         self.phase = "fixture" if offline else "search"
         self.started = monotonic()
         self.pending = False
         self.pool = None
-        self.setWindowTitle("AudioStudio — Prova navigazione indipendente")
+        self.setWindowTitle("AudioStudio — Consultazione visuale Beatport" if integrated else "AudioStudio — Prova navigazione indipendente")
         self.resize(1320,820)
         self.status = QLabel("Avvio del browser indipendente…")
         self.status.setWordWrap(True)
@@ -94,7 +96,7 @@ class Probe(QWidget):
 
     def log(self,message):
         line=f"{monotonic()-self.started:.1f}s | {self.phase} | {message}"
-        print(line,flush=True)
+        if sys.stdout is not None: print(line,flush=True)
         with (self.output/"diagnostica.txt").open("a",encoding="utf-8") as file:
             file.write(line+"\n")
 
@@ -103,7 +105,8 @@ class Probe(QWidget):
         if self.offline:
             self.view.setHtml(fixture())
         else:
-            self.view.load(QUrl(beatport_search_url(self.local["artist"],self.local["title"].split(" (Extended Mix)")[0])))
+            title=re.sub(r"\s*[\[(](?:extended|original)(?: mix)?[\])]\s*$","",self.local["title"],flags=re.I)
+            self.view.load(QUrl(beatport_search_url(self.local["artist"],title)))
         self.log("Richiesta di caricamento avviata")
 
     def loading_changed(self, info):
@@ -192,13 +195,20 @@ class Probe(QWidget):
         for entry in self.ocr_diagnostics:
             self.log("OCR: "+repr(entry))
         try:
-            data,_=self.future.result()
-        except (RuntimeError,ValueError) as err:
-            self.finish(False,"Screenshot acquisito, ma riconoscimento non confermato: "+str(err));return
+            data,artwork=self.future.result()
+        except ValueError as err:
+            self.finish(False,"Screenshot acquisito, ma riconoscimento non confermato: "+str(err),"no_match");return
+        except RuntimeError as err:
+            self.finish(False,"OCR non disponibile: "+str(err));return
         (self.output/"risultato.json").write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8")
+        if self.integrated:
+            if artwork is None:
+                (self.output/"copertina.png").unlink(missing_ok=True)
+            else:
+                artwork.save(self.output/"copertina.png")
         self.finish(True,f"Artista e titolo verificati | Etichetta: {data.get('label','—')} | Anno: {data.get('year','—')}")
 
-    def finish(self,ok,message):
+    def finish(self,ok,message,outcome=None):
         if self.done:return
         self.done=True
         self.deadline.stop()
@@ -208,7 +218,11 @@ class Probe(QWidget):
         self.log(("OK: " if ok else "STOP: ")+message)
         self.status.setText(("RIUSCITO — " if ok else "NON CONCLUSO — ")+message+"\nCartella risultati: "+str(self.output))
         if self.pool:self.pool.shutdown(wait=False,cancel_futures=True)
-        if self.offline:
+        if self.integrated:
+            status=outcome or ("review" if ok else ("cancelled" if message=="Interrotto dall'utente" else "unavailable"))
+            url=self.view.url().toString().split("?",1)[0].split("#",1)[0] if ok else ""
+            (self.output/"status.json").write_text(json.dumps({"status":status,"message":message,"url":url},ensure_ascii=False),encoding="utf-8")
+        if self.offline or self.integrated:
             QTimer.singleShot(0,lambda:self.app.exit(0 if ok else 1))
 
     def closeEvent(self,event):
@@ -216,12 +230,18 @@ class Probe(QWidget):
         event.accept()
 
 
-def main():
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared",type=Path)
     parser.add_argument("--self-test",type=Path,help="Render a synthetic release offline")
-    args=parser.parse_args()
-    if args.self_test:
+    parser.add_argument("--library-request",type=Path,help="Local request from Music Library")
+    args=parser.parse_args(argv)
+    if args.library_request:
+        output=args.library_request.resolve().parent
+        request=json.loads(args.library_request.read_text(encoding="utf-8"))
+        local=request["local"]
+        engine=ocr_engine(Path(request["engine_root"]))
+    elif args.self_test:
         output=args.self_test
         output.mkdir(parents=True,exist_ok=True)
         local={"artist":"Artist","title":"Track"}
@@ -238,7 +258,7 @@ def main():
         engine=ocr_engine(portable)
     app=QApplication([])
     app.setApplicationName("AudioStudioNavigationProbe")
-    probe=Probe(app,output,local,engine,bool(args.self_test))
+    probe=Probe(app,output,local,engine,bool(args.self_test),bool(args.library_request))
     probe.show()
     QTimer.singleShot(0,probe.start)
     return app.exec()

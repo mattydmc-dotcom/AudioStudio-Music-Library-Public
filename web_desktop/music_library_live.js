@@ -987,7 +987,7 @@ function startMusicLibrary() {
             visualRunning=true;
             start.disabled=true;
             const heading=document.createElement("h4");
-            heading.textContent="Consultazione visiva · Elektrobeats / Beatport";
+            heading.textContent="Consultazione visiva · Beatport";
             const status=document.createElement("p"),proposal=document.createElement("div");
             visual.replaceChildren(heading,status,proposal);
             let accepted=0,unmatched=0,stopped=false;
@@ -1000,6 +1000,7 @@ function startMusicLibrary() {
                     try{found=await api.library_visual_find(item.id);}
                     catch(error){status.textContent="Consultazione interrotta: "+error.message;stopped=true;break;}
                     if(!dialog.open)break;
+                    if(found.status==="cancelled"){stopped=true;break;}
                     if(found.manual_screenshot){
                         const failed=found.status==="unavailable";
                         status.textContent=found.message||"Nessuna corrispondenza visiva certa.";

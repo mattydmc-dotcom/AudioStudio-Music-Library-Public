@@ -65,7 +65,7 @@ class DesktopBridge:
         """One user-initiated read-only consultation; the source has no local bridge."""
         from music_library.visual_metadata import ocr_engine, prepare_proposal, public_proposal
         from music_library.metadata_overrides import effective, web_missing
-        from qt_visual_lookup import consult, consult_clipboard, LookupUnavailable, SourceUnavailable
+        from qt_visual_lookup import consult_beatport_process, consult_clipboard, LookupUnavailable, SourceUnavailable, LookupCancelled
         from uuid import uuid4
         if getattr(self,"_visual_busy",False):
             return {"status":"unavailable","message":"Consultazione già in corso"}
@@ -82,24 +82,17 @@ class DesktopBridge:
             if type(screenshot) is not bool:
                 raise ValueError("Modalità di consultazione non valida")
             self._visual_pending=None
-            first_failure=None
             try:
                 if screenshot:
                     match=consult_clipboard(self._window,local,engine)
                     if match is None:
                         return {"status":"cancelled"}
                 else:
-                    try:
-                        match=consult(self._window,local,engine)
-                    except SourceUnavailable as exc:
-                        # Do not retry the failed host; use the independent source.
-                        first_failure=str(exc)
-                        match=None
-                    if match is None:
-                        match=consult(self._window,local,engine,"beatport")
+                    match=consult_beatport_process(self._window,local,ROOT)
+            except LookupCancelled:
+                return {"status":"cancelled"}
             except SourceUnavailable as exc:
-                return {"status":"unavailable","message":"; ".join(filter(None,[first_failure,str(exc)])),
-                        "manual_screenshot":True}
+                return {"status":"unavailable","message":str(exc),"manual_screenshot":True}
             except LookupUnavailable as exc:
                 return {"status":"unavailable","message":str(exc)}
             if match is None:

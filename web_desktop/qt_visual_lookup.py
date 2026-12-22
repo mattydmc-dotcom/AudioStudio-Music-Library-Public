@@ -1,8 +1,11 @@
 """Isolated visible browser for personal, user-initiated catalogue consultation."""
 import io
 import json
+import sys
+import tempfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from PySide6.QtCore import QBuffer, QIODevice, QEventLoop, QTimer, QUrl
+from PySide6.QtCore import QBuffer, QIODevice, QEventLoop, QTimer, QUrl, QProcess
 from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QLineEdit, QPushButton, QDialogButtonBox
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
@@ -278,6 +281,74 @@ def consult(parent,local,engine,source="elektrobeats"):
         # Explicitly destroy the page before its off-the-record profile.
         page.deleteLater()
         dialog.deleteLater()
+
+
+class LookupCancelled(LookupUnavailable):
+    pass
+
+
+def _probe_command(request):
+    if getattr(sys,"frozen",False):
+        return sys.executable,["--visual-child",str(request)]
+    source=Path(__file__).resolve().parents[1]
+    return sys.executable,["-I",str(source/"scripts"/"visual_browser_probe.py"),"--library-request",str(request)]
+
+
+def _probe_result(output, exit_code):
+    status=json.loads((output/"status.json").read_text(encoding="utf-8"))
+    kind=status.get("status")
+    if kind=="cancelled":
+        raise LookupCancelled("Consultazione interrotta")
+    if kind=="no_match":
+        return None
+    if kind!="review" or exit_code!=0:
+        raise SourceUnavailable("Beatport: "+str(status.get("message","consultazione non riuscita")))
+    url=status.get("url","")
+    if not beatport_release_url(url):
+        raise SourceUnavailable("Scheda Beatport non verificata")
+    data=json.loads((output/"risultato.json").read_text(encoding="utf-8"))
+    if not isinstance(data,dict):
+        raise SourceUnavailable("Risposta visuale non valida")
+    artwork=None
+    cover_path=output/"copertina.png"
+    if cover_path.is_file():
+        with Image.open(cover_path) as image:
+            if image.width==image.height and 100<=image.width<=4096:
+                artwork=image.convert("RGB")
+    return data,artwork,url
+
+
+def consult_beatport_process(parent,local,engine_root):
+    """Reuse the independently tested browser with isolated temporary IPC."""
+    with tempfile.TemporaryDirectory(prefix="audiostudio-visual-") as directory:
+        output=Path(directory)
+        request=output/"request.json"
+        identity={key:local.get(key) for key in ("artist","title","album","label","year")}
+        request.write_text(json.dumps({"local":identity,"engine_root":str(engine_root)},
+                                     ensure_ascii=False),encoding="utf-8")
+        program,args=_probe_command(request)
+        process=QProcess()
+        loop=QEventLoop()
+        timeout=QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(loop.quit)
+        process.finished.connect(loop.quit)
+        process.errorOccurred.connect(loop.quit)
+        process.start(program,args)
+        timeout.start(95000)
+        if process.state()!=QProcess.ProcessState.NotRunning:
+            loop.exec()
+        timeout.stop()
+        if process.state()!=QProcess.ProcessState.NotRunning:
+            process.kill()
+            process.waitForFinished(3000)
+            raise SourceUnavailable("Beatport: tempo di consultazione superato")
+        try:
+            if process.exitStatus()!=QProcess.ExitStatus.NormalExit:
+                raise SourceUnavailable("Processo Beatport terminato in modo anomalo")
+            return _probe_result(output,process.exitCode())
+        except (OSError,ValueError,TypeError) as exc:
+            raise SourceUnavailable("Beatport: risposta del browser non disponibile") from exc
 
 
 def consult_clipboard(parent,local,engine):

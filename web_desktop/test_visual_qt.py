@@ -37,6 +37,41 @@ class VisualQtTests(unittest.TestCase):
             channel.workers.shutdown()
             channel.controls.shutdown()
 
+    def test_independent_process_transport_and_terminal_states(self):
+        import json,sys,tempfile
+        from qt_visual_lookup import consult_beatport_process,_probe_result,_probe_command,LookupCancelled,SourceUnavailable
+        app=QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            program,args=_probe_command(root/"request.json")
+            self.assertEqual(program,sys.executable)
+            self.assertIn("--library-request",args)
+            # Exercise the actual QProcess transport with a local synthetic child.
+            script=root/"fixture_child.py"
+            script.write_text(
+                "import json,sys\nfrom pathlib import Path\nfrom PIL import Image\n"
+                "p=Path(sys.argv[1]); request=json.loads(p.read_text(encoding='utf-8')); d=p.parent\n"
+                "assert request['local']['title']=='Track (Extended Mix)'\n"
+                "(d/'status.json').write_text(json.dumps({'status':'review','url':'https://www.beatport.com/it/release/track/123'}))\n"
+                "(d/'risultato.json').write_text(json.dumps({'artist':'Artist','album':'Track','label':'Fixture Label','year':2026,'_mix_unverified':True}))\n"
+                "Image.new('RGB',(180,180),'blue').save(d/'copertina.png')\n",encoding="utf-8")
+            with patch("qt_visual_lookup._probe_command",side_effect=lambda request:
+                       (sys.executable,[str(script),str(request)])):
+                data,cover,url=consult_beatport_process(None,{"artist":"Artist","title":"Track (Extended Mix)"},root)
+            self.assertEqual(data["year"],2026)
+            self.assertEqual(cover.size,(180,180))
+            self.assertTrue(url.endswith("/123"))
+            self.assertTrue(data["_mix_unverified"])
+            for state,exception in (("cancelled",LookupCancelled),("unavailable",SourceUnavailable)):
+                (root/"status.json").write_text(json.dumps({"status":state}),encoding="utf-8")
+                with self.assertRaises(exception):
+                    _probe_result(root,1)
+            (root/"status.json").write_text(json.dumps({"status":"no_match"}),encoding="utf-8")
+            self.assertIsNone(_probe_result(root,1))
+            (root/"status.json").write_text(json.dumps({"status":"review","url":"https://example.test/invalid"}),encoding="utf-8")
+            with self.assertRaises(SourceUnavailable):
+                _probe_result(root,0)
+
     def test_localized_navigation_and_diagnostics_api(self):
         app=QApplication.instance() or QApplication([])
         from PySide6.QtCore import QUrl
