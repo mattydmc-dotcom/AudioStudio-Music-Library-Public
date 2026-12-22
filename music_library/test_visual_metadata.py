@@ -6,7 +6,7 @@ from unittest.mock import patch
 from PIL import Image
 from .catalog import Catalog
 from .metadata_overrides import effective
-from .visual_metadata import (allowed_url, search_url, locate_boxes, read_pixels,
+from .visual_metadata import (allowed_url, search_url, locate_boxes, read_pixels, read_automatic_beatport_pixels,
     prepare_proposal, confirm_proposal, public_proposal, beatport_search_url, beatport_release_url, beatport_search_page, screenshot_header_boxes)
 
 
@@ -108,6 +108,27 @@ class VisualMetadataTests(unittest.TestCase):
         self.assertEqual(data["label"],"Exact Label")
         self.assertNotIn("year",data)
         self.assertEqual(diagnostics,[ocr.return_value])
+
+    @patch("music_library.visual_metadata.recognize",side_effect=[
+        "Track\nArtist\nRelease Date unreadable\nLabel Exact Label",
+        "Track\nArtist\nRelease Date 2026-12-11\nLabel Exact Label"])
+    def test_automatic_compact_retry_preserves_identity_and_fields(self,ocr):
+        diagnostics=[]
+        result,cover=read_automatic_beatport_pixels(self.image,(182,0,400,180),
+                      (0,0,180,180),self.local,"engine",diagnostics)
+        self.assertEqual(result["year"],2026)
+        self.assertEqual(result["label"],"Exact Label")
+        self.assertEqual(cover.size,(180,180))
+        self.assertEqual(ocr.call_count,2)
+        self.assertEqual(len(diagnostics),3)
+
+    @patch("music_library.visual_metadata.recognize",return_value=
+           "Track\nWrong Artist\nRelease Date 2026-12-11\nLabel Exact Label")
+    def test_automatic_retry_does_not_override_identity_mismatch(self,ocr):
+        with self.assertRaises(ValueError):
+            read_automatic_beatport_pixels(self.image,(182,0,400,180),
+                     (0,0,180,180),self.local,"engine")
+        self.assertEqual(ocr.call_count,1)
 
     def test_viewport_geometry_scales_for_high_dpi(self):
         g={"viewport":[400,200],"cover":[0,0,180,180],"text":[182,0,400,180]}

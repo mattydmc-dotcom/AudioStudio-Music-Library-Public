@@ -199,6 +199,24 @@ def read_pixels(image, text_box, cover_box, local, engine, source="elektrobeats"
     return data,cover
 
 
+def read_automatic_beatport_pixels(image, text_box, cover_box, local, engine, diagnostics=None):
+    """Retry a missing field once with a compact upper text panel.
+
+    Leave the manual screenshot reader unchanged. Both attempts require the
+    same identity, date and label validation; never infer or combine fields.
+    """
+    try:
+        return read_pixels(image,text_box,cover_box,local,engine,"beatport",diagnostics)
+    except ValueError as exc:
+        if str(exc) not in ("Data non leggibile","Etichetta non leggibile","Etichetta e data non leggibili"):
+            raise
+    left,top,right,bottom=text_box
+    compact=(left,top,right,top+round((bottom-top)*0.60))
+    if diagnostics is not None:
+        diagnostics.append("Secondo tentativo: pannello superiore compatto")
+    return read_pixels(image,compact,cover_box,local,engine,"beatport",diagnostics)
+
+
 def prepare_proposal(catalog,track_id,data,cover,url,local):
     if not ((allowed_url(url) and urlsplit(url).path=="/music") or beatport_release_url(url)):
         raise ValueError("Fonte visuale non valida")

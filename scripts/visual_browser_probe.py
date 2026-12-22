@@ -24,7 +24,7 @@ from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings, QWebE
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from qt_visual_lookup import LookupPage, BEATPORT_LINK, BEATPORT_GEOMETRY, _snapshot
 from music_library.visual_metadata import (beatport_search_url, beatport_search_page,
-     beatport_release_url, locate_boxes, read_pixels, ocr_engine)
+     beatport_release_url, locate_boxes, read_automatic_beatport_pixels, ocr_engine)
 
 
 def fixture():
@@ -178,9 +178,10 @@ class Probe(QWidget):
             self.finish(False,"Screenshot acquisito; motore OCR non disponibile");return
         self.phase="ocr"
         self.status.setText("Screenshot acquisito. Verifica del brano con OCR locale…")
-        self.deadline.start(18000)
+        self.deadline.start(32000)
+        self.ocr_diagnostics=[]
         self.pool=ThreadPoolExecutor(max_workers=1)
-        self.future=self.pool.submit(read_pixels,image,text,cover,self.local,self.engine,"beatport")
+        self.future=self.pool.submit(read_automatic_beatport_pixels,image,text,cover,self.local,self.engine,self.ocr_diagnostics)
         self.ocr_poll=QTimer(self)
         self.ocr_poll.timeout.connect(self.check_ocr)
         self.ocr_poll.start(100)
@@ -188,6 +189,8 @@ class Probe(QWidget):
     def check_ocr(self):
         if self.done or not self.future.done():return
         self.ocr_poll.stop()
+        for entry in self.ocr_diagnostics:
+            self.log("OCR: "+repr(entry))
         try:
             data,_=self.future.result()
         except (RuntimeError,ValueError) as err:
