@@ -259,10 +259,7 @@ function startMusicLibrary() {
                         command("Ripristina metadati online",()=>discogsReset(track.id));
                         command("Analizza brano",()=>libraryScanDialog([track.id]));
                         const audioIds=selection.has(track.id)&&selection.size>1?[...selection]:[track.id];
-                        command("Ricalcola BPM e tonalità"+(audioIds.length>1?" ("+audioIds.length+")":""),async()=>{
-                            await api.library_analysis_start(audioIds);
-                            await monitorAnalysis();
-                        },!track.available);
+                        command("Ricalcola BPM e tonalità"+(audioIds.length>1?" ("+audioIds.length+")":""),()=>audioAnalysisDialog(audioIds),!track.available);
                         command("Analizza selezione ("+selection.size+")",()=>libraryScanDialog([...selection]),selection.size<2);
                         for(const [field,label,value] of [["bpm","BPM",detail.bpm],["camelot","Camelot",detail.musical_key]]){
                             command("Correggi "+label,async()=>{
@@ -418,19 +415,56 @@ function startMusicLibrary() {
         finally{setTimeout(pollPlayback,250);}
     }
     pollPlayback();
-    let analysisTimer=null;
-    async function monitorAnalysis(){
-        clearTimeout(analysisTimer);
-        try{
-            const state=await api.library_analysis_status();
-            if(state.status==="running"){
-                el("count").textContent="Analisi: "+state.percent+"% · "+state.completed+"/"+state.total;
-                analysisTimer=setTimeout(monitorAnalysis,750);
-            }else{
-                await refresh();
-                el("count").textContent+=" · Analisi: "+state.completed+"/"+state.total+" · Errori: "+state.failed;
+    let audioAnalysisActive=null;
+    function audioAnalysisDialog(ids){
+        if(audioAnalysisActive){
+            if(!audioAnalysisActive.open)audioAnalysisActive.showModal();
+            return;
+        }
+        const dialog=document.createElement("dialog");
+        dialog.style.cssText="background:#20383e;color:#edf4f5;border:1px solid #d4aa70;border-radius:8px;padding:24px;width:min(520px,88vw);max-height:85vh;overflow:auto";
+        const title=document.createElement("h3");title.textContent="Analisi BPM e tonalità";
+        const status=document.createElement("p");status.setAttribute("role","status");status.setAttribute("aria-live","polite");status.textContent="Avvio analisi…";
+        const progress=document.createElement("progress");progress.style.cssText="width:100%;accent-color:#d4aa70";progress.max=Math.max(1,ids.length);progress.setAttribute("aria-label","Avanzamento analisi audio");
+        const summary=document.createElement("p");summary.textContent="0 / "+ids.length+" brani elaborati";
+        const detail=document.createElement("p");detail.style.whiteSpace="pre-line";
+        const controls=document.createElement("div");controls.className="actions";
+        const stop=document.createElement("button");stop.textContent="Interrompi";stop.disabled=true;
+        const close=document.createElement("button");close.textContent="Chiudi";close.onclick=()=>dialog.close();
+        controls.append(stop,close);dialog.append(title,status,progress,summary,detail,controls);
+        let finished=false,stopping=false;
+        audioAnalysisActive=dialog;
+        const finish=()=>{finished=true;stop.disabled=true;if(audioAnalysisActive===dialog)audioAnalysisActive=null;if(!dialog.open)dialog.remove();};
+        dialog.addEventListener("close",()=>{if(finished)dialog.remove();});
+        document.body.append(dialog);dialog.showModal();
+        stop.onclick=async()=>{
+            stopping=true;stop.disabled=true;status.textContent="Interruzione dopo il brano in corso…";
+            try{await api.library_analysis_cancel();}catch(e){stopping=false;stop.disabled=false;detail.textContent=e.message;}
+        };
+        async function render(state){
+            const running=state.status==="running";
+            const total=state.total,done=state.completed,failed=state.failed;
+            progress.max=Math.max(1,total);
+            // Single-track work has no measurable internal percentage.
+            if(running&&total===1)progress.removeAttribute("value");else progress.value=done;
+            summary.textContent=done+" / "+total+" brani elaborati"+(failed?" · Errori: "+failed:"");
+            if(running){
+                status.textContent=stopping?"Interruzione dopo il brano in corso…":"Analisi in corso… · Brano "+Math.min(done+1,total)+" di "+total;
+                stop.disabled=stopping;
+                el("count").textContent="Analisi BPM e tonalità: "+done+"/"+total;
+                setTimeout(poll,500);
+                return;
             }
-        }catch(e){el("count").textContent=e.message;}
+            status.textContent=state.status==="cancelled"?"Analisi interrotta":failed?"Analisi terminata con errori":"Analisi terminata";
+            detail.textContent=(state.errors||[]).slice(0,3).map(e=>e.message).join("\n");
+            if(failed>3)detail.textContent+="\nAltri errori: "+(failed-3);
+            finish();
+            await refresh();
+            el("count").textContent+=" · "+status.textContent+": "+done+"/"+total;
+        }
+        function showError(e){status.textContent="Impossibile verificare l’analisi";detail.textContent=e.message;progress.hidden=true;finish();el("count").textContent=e.message;}
+        async function poll(){try{await render(await api.library_analysis_status());}catch(e){showError(e);}}
+        (async()=>{try{await render(await api.library_analysis_start(ids));}catch(e){showError(e);}})();
     }
     // Temporary modal using the existing settings entry; no changes to the approved layout.
     // Independent web source. Results are suggestions, never written without confirmation.
